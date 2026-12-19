@@ -422,8 +422,7 @@ Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
   late final PlatformFile? picked;
   try {
     picked = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: const ['pvault'],
+      type: FileType.any,
     );
   } catch (error) {
     if (context.mounted) {
@@ -437,6 +436,14 @@ Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
     return;
   }
   if (picked == null) return;
+  if (!picked.name.toLowerCase().endsWith('.pvault')) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please select a .pvault backup file')),
+      );
+    }
+    return;
+  }
   if (!context.mounted) return;
   final password = await _askPassword(
     context,

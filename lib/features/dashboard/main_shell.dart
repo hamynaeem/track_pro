@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:android_file_picker/android_file_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/material.dart';
@@ -503,48 +502,8 @@ Future<void> _importDocuments(
   try {
     result = await FilePicker.pickFiles(
       dialogTitle: 'Import documents',
-      type: FileType.custom,
-      androidOptions: const FilePickerAndroidOptions(
-        safOptions: AndroidSAFOptions(grant: AndroidSAFGrant.lifetime),
-      ),
-      allowedExtensions: const [
-        'pdf',
-        'jpg',
-        'jpeg',
-        'png',
-        'webp',
-        'doc',
-        'docx',
-        'xls',
-        'xlsx',
-        'ppt',
-        'pptx',
-        'txt',
-        'csv',
-        'rtf',
-        'md',
-        'html',
-        'htm',
-        'odt',
-        'ods',
-        'odp',
-        'odg',
-        'epub',
-        'json',
-        'xml',
-        'yaml',
-        'yml',
-        'eml',
-        'tex',
-        'log',
-      ],
+      type: FileType.any,
     );
-    for (final file in result) {
-      if (file is AndroidPlatformFile) {
-        final safHandle = file.safHandle;
-        if (safHandle != null) await safHandle.releaseGrant();
-      }
-    }
   } catch (error) {
     if (context.mounted) {
       final message = error.toString().contains('No Activity found')
