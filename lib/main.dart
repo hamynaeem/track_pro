@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -27,11 +26,17 @@ class PrivateVaultApp extends ConsumerWidget {
       },
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF315C9F), brightness: Brightness.light),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF315C9F),
+          brightness: Brightness.light,
+        ),
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF315C9F), brightness: Brightness.dark),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF315C9F),
+          brightness: Brightness.dark,
+        ),
       ),
       home: const VaultLifecycle(),
     );
@@ -45,13 +50,40 @@ class VaultLifecycle extends ConsumerStatefulWidget {
   ConsumerState<VaultLifecycle> createState() => _VaultLifecycleState();
 }
 
-class _VaultLifecycleState extends ConsumerState<VaultLifecycle> with WidgetsBindingObserver {
+class _VaultLifecycleState extends ConsumerState<VaultLifecycle>
+    with WidgetsBindingObserver {
   DateTime? _backgroundAt;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _loadSettings();
+  }
+
+  Future<void> _loadSettings() async {
+    final db = ref.read(databaseProvider);
+    final rows = await db
+        .customSelect('SELECT key, value FROM app_settings')
+        .get();
+    for (final row in rows) {
+      final key = row.read<String>('key');
+      final value = row.read<String>('value');
+      if (key == 'theme') {
+        ref.read(themeModeProvider.notifier).state = ThemeModeSetting.values
+            .firstWhere(
+              (setting) => setting.name == value,
+              orElse: () => ThemeModeSetting.system,
+            );
+      } else if (key == 'autoLockMinutes') {
+        final minutes = int.tryParse(value);
+        if (minutes != null && minutes > 0) {
+          ref.read(autoLockMinutesProvider.notifier).state = minutes;
+        }
+      } else if (key == 'biometricUnlock') {
+        ref.read(biometricUnlockProvider.notifier).state = value == 'true';
+      }
+    }
   }
 
   @override
@@ -62,13 +94,16 @@ class _VaultLifecycleState extends ConsumerState<VaultLifecycle> with WidgetsBin
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.paused) {
       _backgroundAt = DateTime.now();
     }
     if (state == AppLifecycleState.resumed) {
-      final elapsed = _backgroundAt == null ? 0 : DateTime.now().difference(_backgroundAt!).inSeconds;
+      final elapsed = _backgroundAt == null
+          ? 0
+          : DateTime.now().difference(_backgroundAt!).inSeconds;
       final timeout = ref.read(autoLockMinutesProvider) * 60;
-      if (elapsed > timeout || _backgroundAt != null) {
+      _backgroundAt = null;
+      if (elapsed >= timeout) {
         ref.read(vaultSecurityProvider).lock();
         ref.read(appLockedProvider.notifier).state = true;
       }

@@ -1,16 +1,29 @@
-# track_pro
+# PrivateVault
 
-A new Flutter project.
+PrivateVault is an offline Flutter vault for private documents and password records.
 
-## Getting Started
+## Features
 
-This project is a starting point for a Flutter application.
+- Import common image, PDF, Office, text, and OpenDocument files through the system file picker.
+- Keep imported documents in app-private storage with SQLite metadata and folder organization.
+- View PDFs in-app; open other document formats with an installed compatible application.
+- Capture multi-page scans, automatically crop clear page/background boundaries on-device, and save private PDFs.
+- Create, rename, nest, and delete folders, and move documents between folders.
+- Store password records encrypted at rest using an AES-GCM key held in Android Keystore-backed secure storage.
+- Export and restore versioned `.pvault` archives encrypted with AES-256-GCM and an Argon2id-derived backup password.
 
-A few resources to get you started if this is your first Flutter project:
+Backup passwords are independent from the app PIN. Keep the backup password safe; there is no cloud recovery service.
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
+## Development
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+```shell
+flutter pub get
+dart format .
+flutter analyze
+flutter test
+flutter build apk --release
+```
+
+The Android release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
+
+SAF import/export, camera capture, PDF rendering, biometrics, and backup restore should be tested on a physical Android device or emulator in addition to automated tests.

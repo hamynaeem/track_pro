@@ -28,9 +28,9 @@ class _PinScreenState extends ConsumerState<PinScreen> {
     final hasPin = await ref.read(vaultSecurityProvider).hasPin();
     if (mounted) {
       setState(() {
-      _hasPin = hasPin;
-      _loading = false;
-    });
+        _hasPin = hasPin;
+        _loading = false;
+      });
     }
   }
 
@@ -40,56 +40,86 @@ class _PinScreenState extends ConsumerState<PinScreen> {
       _error = null;
     });
     final security = ref.read(vaultSecurityProvider);
-    if (_hasPin) {
-      final ok = await security.unlockWithPin(_pin.text);
-      if (!ok) {
-        if (mounted) {
-          setState(() {
-          _loading = false;
-          _error = 'Incorrect PIN';
-        });
+    try {
+      if (_hasPin) {
+        final ok = await security.unlockWithPin(_pin.text);
+        if (!ok) {
+          if (mounted) {
+            setState(() {
+              _loading = false;
+              _error = 'Incorrect PIN';
+            });
+          }
+          return;
         }
-        return;
-      }
-    } else {
-      if (_pin.text.length < 6) {
-        if (mounted) {
-          setState(() {
-          _loading = false;
-          _error = 'Use at least 6 digits';
-        });
+      } else {
+        if (_pin.text.length < 6 || !RegExp(r'^\d+$').hasMatch(_pin.text)) {
+          if (mounted) {
+            setState(() {
+              _loading = false;
+              _error = 'Use at least 6 digits';
+            });
+          }
+          return;
         }
-        return;
-      }
-      if (_pin.text != _confirm.text) {
-        if (mounted) {
-          setState(() {
-          _loading = false;
-          _error = 'PIN entries do not match';
-        });
+        if (_pin.text != _confirm.text) {
+          if (mounted) {
+            setState(() {
+              _loading = false;
+              _error = 'PIN entries do not match';
+            });
+          }
+          return;
         }
-        return;
+        await security.createPin(_pin.text);
       }
-      await security.createPin(_pin.text);
-    }
-    if (mounted) {
-      ref.read(appLockedProvider.notifier).state = false;
+      if (mounted) ref.read(appLockedProvider.notifier).state = false;
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = 'Could not unlock vault: $error';
+        });
+      }
     }
   }
 
   Future<void> _biometric() async {
-    final auth = LocalAuthentication();
-    final can = await auth.canCheckBiometrics || await auth.isDeviceSupported();
-    if (!can) return;
-    final ok = await auth.authenticate(
-      localizedReason: 'Unlock PrivateVault',
-      biometricOnly: true,
-    );
-    if (ok && mounted) ref.read(appLockedProvider.notifier).state = false;
+    try {
+      final auth = LocalAuthentication();
+      final can =
+          await auth.canCheckBiometrics || await auth.isDeviceSupported();
+      if (!can) {
+        if (mounted) {
+          setState(() => _error = 'Biometric authentication is unavailable');
+        }
+        return;
+      }
+      final ok = await auth.authenticate(
+        localizedReason: 'Unlock PrivateVault',
+        biometricOnly: true,
+      );
+      if (!ok) return;
+      final unlocked = await ref
+          .read(vaultSecurityProvider)
+          .unlockWithDeviceKey();
+      if (!unlocked) {
+        if (mounted) {
+          setState(
+            () => _error = 'Unlock with your PIN once before using biometrics',
+          );
+        }
+        return;
+      }
+      if (mounted) ref.read(appLockedProvider.notifier).state = false;
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Biometric unlock failed: $error');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final biometricEnabled = ref.watch(biometricUnlockProvider);
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
@@ -105,12 +135,16 @@ class _PinScreenState extends ConsumerState<PinScreen> {
                 children: [
                   const Icon(Icons.shield_rounded, size: 72),
                   const SizedBox(height: 16),
-                  Text(_hasPin ? 'Unlock PrivateVault' : 'Create your PIN',
-                      style: Theme.of(context).textTheme.headlineSmall),
+                  Text(
+                    _hasPin ? 'Unlock PrivateVault' : 'Create your PIN',
+                    style: Theme.of(context).textTheme.headlineSmall,
+                  ),
                   const SizedBox(height: 8),
-                  Text(_hasPin
-                      ? 'Your vault is protected and stored offline.'
-                      : 'Choose a 6-digit PIN. A recovery key workflow will be added to backup settings.'),
+                  Text(
+                    _hasPin
+                        ? 'Your vault is protected and stored offline.'
+                        : 'Choose a PIN with at least 6 digits.',
+                  ),
                   const SizedBox(height: 24),
                   TextField(
                     controller: _pin,
@@ -135,15 +169,24 @@ class _PinScreenState extends ConsumerState<PinScreen> {
                   ],
                   if (_error != null) ...[
                     const SizedBox(height: 12),
-                    Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    Text(
+                      _error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
                   ],
                   const SizedBox(height: 18),
-                  FilledButton(onPressed: _submit, child: Text(_hasPin ? 'Unlock' : 'Create PIN')),
-                  if (_hasPin) TextButton.icon(
-                    onPressed: _biometric,
-                    icon: const Icon(Icons.fingerprint),
-                    label: const Text('Use fingerprint or face'),
+                  FilledButton(
+                    onPressed: _submit,
+                    child: Text(_hasPin ? 'Unlock' : 'Create PIN'),
                   ),
+                  if (_hasPin && biometricEnabled)
+                    TextButton.icon(
+                      onPressed: _biometric,
+                      icon: const Icon(Icons.fingerprint),
+                      label: const Text('Use fingerprint or face'),
+                    ),
                 ],
               ),
             ),
@@ -151,5 +194,12 @@ class _PinScreenState extends ConsumerState<PinScreen> {
         ),
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    _pin.dispose();
+    _confirm.dispose();
+    super.dispose();
   }
 }
