@@ -26,6 +26,7 @@ class PrivateVaultApp extends ConsumerWidget {
       },
       theme: ThemeData(
         useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFFF5F7FC),
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF315C9F),
           brightness: Brightness.light,
@@ -33,6 +34,7 @@ class PrivateVaultApp extends ConsumerWidget {
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFF070D1D),
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF315C9F),
           brightness: Brightness.dark,
@@ -63,6 +65,7 @@ class _VaultLifecycleState extends ConsumerState<VaultLifecycle>
 
   Future<void> _loadSettings() async {
     final db = ref.read(databaseProvider);
+    await db.initialize();
     final rows = await db
         .customSelect('SELECT key, value FROM app_settings')
         .get();

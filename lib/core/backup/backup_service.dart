@@ -342,6 +342,15 @@ class BackupService {
           );
         }
       });
+      db.notifyTablesUpdated(const [
+        'document_tags',
+        'documents',
+        'password_entries',
+        'folders',
+        'categories',
+        'app_settings',
+        'backup_history',
+      ]);
       databaseCommitted = true;
 
       final restoredCount = await db

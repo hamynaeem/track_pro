@@ -107,7 +107,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
     var persisted = false;
     try {
       final dir = await getApplicationDocumentsDirectory();
-      final vaultDir = Directory(p.join(dir.path, 'vault_files'));
+      final vaultDir = Directory(p.join(dir.path, 'vault_files', 'Scanned'));
       await vaultDir.create(recursive: true);
       final safeName = p
           .basename(name.trim())
@@ -138,6 +138,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
               relativePath: p.relative(output.path, from: dir.path),
               mimeType: 'application/pdf',
               sizeBytes: await output.length(),
+              category: 'Scanned',
               isScanned: true,
               folderId: _folderId,
             );
@@ -217,7 +218,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
     var persisted = false;
     try {
       final dir = await getApplicationDocumentsDirectory();
-      final vaultDir = Directory(p.join(dir.path, 'vault_files'));
+      final vaultDir = Directory(p.join(dir.path, 'vault_files', 'Scanned'));
       await vaultDir.create(recursive: true);
       final safeName = p
           .basename(baseName.trim())
@@ -239,11 +240,13 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
             relativePath: p.relative(file.path, from: dir.path),
             mimeType: 'image/jpeg',
             sizeBytes: await file.length(),
+            category: 'Scanned',
             isScanned: true,
             folderId: _folderId,
           );
         }
       });
+      db.notifyTablesUpdated(const ['documents']);
       persisted = true;
       ref.read(vaultRevisionProvider.notifier).update((value) => value + 1);
       final capturedPages = List<File>.from(_pages);
@@ -297,111 +300,121 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return const SafeArea(child: Center(child: CircularProgressIndicator()));
+      return const Scaffold(
+        body: SafeArea(child: Center(child: CircularProgressIndicator())),
+      );
     }
     final controller = _controller;
     if (controller == null) {
-      return SafeArea(
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Text(
-              _error ?? 'Camera unavailable on this device',
-              textAlign: TextAlign.center,
+      return Scaffold(
+        appBar: AppBar(title: const Text('Document scanner')),
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                _error ?? 'Camera unavailable on this device',
+                textAlign: TextAlign.center,
+              ),
             ),
           ),
         ),
       );
     }
-    return SafeArea(
-      child: Column(
-        children: [
-          Expanded(
-            child: AspectRatio(
-              aspectRatio: controller.value.aspectRatio,
-              child: CameraPreview(controller),
+    return Scaffold(
+      appBar: AppBar(title: const Text('Document scanner')),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: AspectRatio(
+                aspectRatio: controller.value.aspectRatio,
+                child: CameraPreview(controller),
+              ),
             ),
-          ),
-          StreamBuilder(
-            stream: ref.watch(databaseProvider).watchFolders(),
-            builder: (_, snapshot) {
-              final folders = snapshot.data ?? const [];
-              return Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: DropdownButtonFormField<int?>(
-                  initialValue: _folderId,
-                  decoration: const InputDecoration(
-                    labelText: 'Save in folder',
+            StreamBuilder(
+              stream: ref.watch(databaseProvider).watchFolders(),
+              builder: (_, snapshot) {
+                final folders = snapshot.data ?? const [];
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: DropdownButtonFormField<int?>(
+                    initialValue: _folderId,
+                    decoration: const InputDecoration(
+                      labelText: 'Save in folder',
+                    ),
+                    items: [
+                      const DropdownMenuItem<int?>(
+                        value: null,
+                        child: Text('No folder'),
+                      ),
+                      ...folders.map(
+                        (folder) => DropdownMenuItem<int?>(
+                          value: folder.id,
+                          child: Text(folder.name),
+                        ),
+                      ),
+                    ],
+                    onChanged: (value) => setState(() => _folderId = value),
                   ),
-                  items: [
-                    const DropdownMenuItem<int?>(
-                      value: null,
-                      child: Text('No folder'),
-                    ),
-                    ...folders.map(
-                      (folder) => DropdownMenuItem<int?>(
-                        value: folder.id,
-                        child: Text(folder.name),
+                );
+              },
+            ),
+            Container(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      Text(
+                        '${_pages.length} page(s)',
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
-                    ),
-                  ],
-                  onChanged: (value) => setState(() => _folderId = value),
-                ),
-              );
-            },
-          ),
-          Container(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    Text(
-                      '${_pages.length} page(s)',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    IconButton(
-                      onPressed: _pages.isEmpty || _saving
-                          ? null
-                          : () async {
-                              final last = _pages.removeLast();
-                              if (await last.exists()) await last.delete();
-                              if (mounted) setState(() {});
-                            },
-                      tooltip: 'Retake last page',
-                      icon: const Icon(Icons.undo),
-                    ),
-                    FloatingActionButton(
-                      onPressed: _saving ? null : _capture,
-                      child: const Icon(Icons.camera_alt),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.tonal(
-                        onPressed: _pages.isEmpty || _saving ? null : _savePdf,
-                        child: Text(_saving ? 'Saving...' : 'Save PDF'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton.tonal(
+                      IconButton(
                         onPressed: _pages.isEmpty || _saving
                             ? null
-                            : _saveImages,
-                        child: const Text('Save images'),
+                            : () async {
+                                final last = _pages.removeLast();
+                                if (await last.exists()) await last.delete();
+                                if (mounted) setState(() {});
+                              },
+                        tooltip: 'Retake last page',
+                        icon: const Icon(Icons.undo),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                      FloatingActionButton(
+                        onPressed: _saving ? null : _capture,
+                        child: const Icon(Icons.camera_alt),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: _pages.isEmpty || _saving
+                              ? null
+                              : _savePdf,
+                          child: Text(_saving ? 'Saving...' : 'Save PDF'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton.tonal(
+                          onPressed: _pages.isEmpty || _saving
+                              ? null
+                              : _saveImages,
+                          child: const Text('Save images'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

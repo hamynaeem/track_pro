@@ -1,12 +1,17 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:local_auth/local_auth.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/backup/backup_service.dart';
 import '../../core/providers.dart';
+import '../../core/services/native_file_import_service.dart';
+import '../../core/widgets/liquid_glass.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -16,119 +21,137 @@ class SettingsScreen extends ConsumerWidget {
     final theme = ref.watch(themeModeProvider);
     final timeout = ref.watch(autoLockMinutesProvider);
     final biometricEnabled = ref.watch(biometricUnlockProvider);
-    return SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Text('Settings', style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 16),
-          _SettingsSection(
-            title: 'Security',
-            children: [
-              ListTile(
-                leading: const Icon(Icons.pin),
-                title: const Text('Change PIN'),
-                onTap: () => _changePin(context, ref),
-              ),
-              ListTile(
-                leading: const Icon(Icons.fingerprint),
-                title: const Text('Biometric unlock'),
-                subtitle: Text(
-                  biometricEnabled
-                      ? 'Enabled on this device'
-                      : 'Fingerprint or face where supported',
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: dark
+              ? const [Color(0xFF071326), Color(0xFF0D1830), Color(0xFF070D1D)]
+              : const [Color(0xFFF7FAFF), Color(0xFFEAF1FF), Color(0xFFF8F9FD)],
+        ),
+      ),
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 110),
+          children: [
+            Text(
+              'Settings',
+              style: Theme.of(
+                context,
+              ).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 16),
+            _SettingsSection(
+              title: 'Security',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.pin),
+                  title: const Text('Change PIN'),
+                  onTap: () => _changePin(context, ref),
                 ),
-                trailing: Switch(
-                  value: biometricEnabled,
-                  onChanged: (enabled) =>
-                      _toggleBiometric(context, ref, enabled),
+                ListTile(
+                  leading: const Icon(Icons.fingerprint),
+                  title: const Text('Biometric unlock'),
+                  subtitle: Text(
+                    biometricEnabled
+                        ? 'Enabled on this device'
+                        : 'Fingerprint or face where supported',
+                  ),
+                  trailing: Switch(
+                    value: biometricEnabled,
+                    onChanged: (enabled) =>
+                        _toggleBiometric(context, ref, enabled),
+                  ),
                 ),
-              ),
-              ListTile(
-                leading: const Icon(Icons.timer_outlined),
-                title: const Text('Auto-lock timeout'),
-                trailing: DropdownButton<int>(
-                  value: timeout,
-                  items: const [1, 5, 15, 30]
-                      .map(
-                        (v) => DropdownMenuItem(
-                          value: v,
-                          child: Text(v == 1 ? '1 minute' : '$v minutes'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (value) {
-                    final minutes = value ?? 1;
-                    ref.read(autoLockMinutesProvider.notifier).state = minutes;
-                    _saveSetting(ref, 'autoLockMinutes', '$minutes');
-                  },
+                ListTile(
+                  leading: const Icon(Icons.timer_outlined),
+                  title: const Text('Auto-lock timeout'),
+                  trailing: DropdownButton<int>(
+                    value: timeout,
+                    items: const [1, 5, 15, 30]
+                        .map(
+                          (v) => DropdownMenuItem(
+                            value: v,
+                            child: Text(v == 1 ? '1 minute' : '$v minutes'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (value) {
+                      final minutes = value ?? 1;
+                      ref.read(autoLockMinutesProvider.notifier).state =
+                          minutes;
+                      _saveSetting(ref, 'autoLockMinutes', '$minutes');
+                    },
+                  ),
                 ),
-              ),
-            ],
-          ),
-          _SettingsSection(
-            title: 'Appearance',
-            children: [
-              ListTile(
-                leading: const Icon(Icons.palette_outlined),
-                title: const Text('Theme'),
-                trailing: DropdownButton<ThemeModeSetting>(
-                  value: theme,
-                  items: const [
-                    DropdownMenuItem(
-                      value: ThemeModeSetting.system,
-                      child: Text('System'),
-                    ),
-                    DropdownMenuItem(
-                      value: ThemeModeSetting.light,
-                      child: Text('Light'),
-                    ),
-                    DropdownMenuItem(
-                      value: ThemeModeSetting.dark,
-                      child: Text('Dark'),
-                    ),
-                  ],
-                  onChanged: (value) {
-                    final mode = value ?? ThemeModeSetting.system;
-                    ref.read(themeModeProvider.notifier).state = mode;
-                    _saveSetting(ref, 'theme', mode.name);
-                  },
+              ],
+            ),
+            _SettingsSection(
+              title: 'Appearance',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.palette_outlined),
+                  title: const Text('Theme'),
+                  trailing: DropdownButton<ThemeModeSetting>(
+                    value: theme,
+                    items: const [
+                      DropdownMenuItem(
+                        value: ThemeModeSetting.system,
+                        child: Text('System'),
+                      ),
+                      DropdownMenuItem(
+                        value: ThemeModeSetting.light,
+                        child: Text('Light'),
+                      ),
+                      DropdownMenuItem(
+                        value: ThemeModeSetting.dark,
+                        child: Text('Dark'),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      final mode = value ?? ThemeModeSetting.system;
+                      ref.read(themeModeProvider.notifier).state = mode;
+                      _saveSetting(ref, 'theme', mode.name);
+                    },
+                  ),
                 ),
-              ),
-            ],
-          ),
-          _SettingsSection(
-            title: 'Backup & restore',
-            children: [
-              ListTile(
-                leading: const Icon(Icons.backup_outlined),
-                title: const Text('Create encrypted backup'),
-                subtitle: const Text('Save a complete .pvault archive'),
-                onTap: () => _createBackup(context, ref),
-              ),
-              ListTile(
-                leading: const Icon(Icons.restore),
-                title: const Text('Restore backup'),
-                subtitle: const Text(
-                  'Existing data is replaced only after confirmation',
+              ],
+            ),
+            _SettingsSection(
+              title: 'Backup & restore',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.backup_outlined),
+                  title: const Text('Create encrypted backup'),
+                  subtitle: const Text('Save a complete .pvault archive'),
+                  onTap: () => _createBackup(context, ref),
                 ),
-                onTap: () => _restoreBackup(context, ref),
-              ),
-            ],
-          ),
-          _SettingsSection(
-            title: 'Privacy',
-            children: const [
-              ListTile(
-                leading: Icon(Icons.privacy_tip_outlined),
-                title: Text('About & privacy'),
-                subtitle: Text(
-                  'PrivateVault works offline. No analytics, ads, accounts, or cloud sync.',
+                ListTile(
+                  leading: const Icon(Icons.restore),
+                  title: const Text('Restore backup'),
+                  subtitle: const Text(
+                    'Existing data is replaced only after confirmation',
+                  ),
+                  onTap: () => _restoreBackup(context, ref),
                 ),
-              ),
-            ],
-          ),
-        ],
+              ],
+            ),
+            _SettingsSection(
+              title: 'Privacy',
+              children: const [
+                ListTile(
+                  leading: Icon(Icons.privacy_tip_outlined),
+                  title: Text('About & privacy'),
+                  subtitle: Text(
+                    'PrivateVault works offline. No analytics, ads, accounts, or cloud sync.',
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -140,8 +163,10 @@ class _SettingsSection extends StatelessWidget {
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => Card(
+  Widget build(BuildContext context) => LiquidGlassCard(
     margin: const EdgeInsets.only(bottom: 14),
+    padding: EdgeInsets.zero,
+    borderRadius: 24,
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -193,10 +218,7 @@ Future<void> _toggleBiometric(
 }
 
 Future<void> _saveSetting(WidgetRef ref, String key, String value) =>
-    ref.read(databaseProvider).customStatement(
-      'INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)',
-      [key, value],
-    );
+    ref.read(databaseProvider).saveAppSetting(key, value);
 
 Future<void> _changePin(BuildContext context, WidgetRef ref) async {
   final oldPin = TextEditingController();
@@ -419,11 +441,9 @@ Future<void> _createBackup(BuildContext context, WidgetRef ref) async {
 }
 
 Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
-  late final PlatformFile? picked;
+  NativeImportedFile? picked;
   try {
-    picked = await FilePicker.pickFile(
-      type: FileType.any,
-    );
+    picked = await NativeFileImportService().pickBackupFile();
   } catch (error) {
     if (context.mounted) {
       final message = error.toString().contains('No Activity found')
@@ -436,7 +456,7 @@ Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
     return;
   }
   if (picked == null) return;
-  if (!picked.name.toLowerCase().endsWith('.pvault')) {
+  if (!picked.originalName.toLowerCase().endsWith('.pvault')) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please select a .pvault backup file')),
@@ -454,7 +474,10 @@ Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
   if (!context.mounted) return;
   late final Uint8List bytes;
   try {
-    bytes = await picked.readAsBytes();
+    final directory = await getApplicationDocumentsDirectory();
+    bytes = await File(
+      p.join(directory.path, picked.relativePath),
+    ).readAsBytes();
   } catch (error) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
