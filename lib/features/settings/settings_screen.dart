@@ -1,27 +1,119 @@
-import 'dart:io';
-import 'dart:typed_data';
-
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:local_auth/local_auth.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
-import '../../core/backup/backup_service.dart';
+import '../../core/database/app_database.dart';
 import '../../core/providers.dart';
-import '../../core/services/native_file_import_service.dart';
+import '../../core/services/native_bridge_service.dart';
+import '../../core/utils/formatters.dart';
 import '../../core/widgets/liquid_glass.dart';
+import '../applock/applock_screen.dart';
+import '../authentication/profile_screen.dart';
+import '../backup/backup_screen.dart';
 
-class SettingsScreen extends ConsumerWidget {
+final _storageBreakdownFutureProvider =
+    FutureProvider.autoDispose<DeviceStorageBreakdown>((ref) async {
+      ref.watch(vaultRevisionProvider);
+      ref.watch(storageRefreshRevisionProvider);
+      final db = ref.watch(databaseProvider);
+      return ref.watch(nativeBridgeProvider).getStorageBreakdown(db);
+    });
+
+class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+  bool _blockScreenshots = false;
+  bool _clearingCache = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrivacyFlag();
+  }
+
+  Future<void> _loadPrivacyFlag() async {
+    final val = await ref
+        .read(databaseProvider)
+        .getAppSetting('blockScreenshots');
+    if (mounted) {
+      setState(() => _blockScreenshots = val == 'true');
+    }
+  }
+
+  Future<void> _toggleScreenshotBlock(bool enabled) async {
+    setState(() => _blockScreenshots = enabled);
+    await ref
+        .read(databaseProvider)
+        .saveAppSetting('blockScreenshots', '$enabled');
+    try {
+      await const MethodChannel(
+        'com.privatevault/device_storage',
+      ).invokeMethod<void>('setScreenshotProtection', {'enabled': enabled});
+    } catch (_) {}
+  }
+
+  Future<void> _clearCache() async {
+    setState(() => _clearingCache = true);
+    try {
+      await ref.read(thumbnailServiceProvider).clearCache();
+      await ref.read(nativeBridgeProvider).clearNativeCache();
+      ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Thumbnail and app cache cleared')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _clearingCache = false);
+    }
+  }
+
+  Future<void> _confirmClearRecent() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear Recent History?'),
+        content: const Text(
+          'This removes your recently opened history list only. None of your original documents or images will be deleted.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear Recent'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await ref.read(databaseProvider).clearRecentFiles();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Recent history cleared (documents preserved)'),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final user = ref.watch(currentUserProvider);
     final theme = ref.watch(themeModeProvider);
     final timeout = ref.watch(autoLockMinutesProvider);
-    final biometricEnabled = ref.watch(biometricUnlockProvider);
+    final autoBackup = ref.watch(autoBackupEnabledProvider);
+    final appLockCfg = ref.watch(appLockConfigProvider);
+    final storageAsync = ref.watch(_storageBreakdownFutureProvider);
     final dark = Theme.of(context).brightness == Brightness.dark;
+
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -34,119 +126,183 @@ class SettingsScreen extends ConsumerWidget {
       ),
       child: SafeArea(
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 18, 16, 110),
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 110),
           children: [
             Text(
               'Settings',
               style: Theme.of(
                 context,
-              ).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700),
+              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
             ),
-            const SizedBox(height: 16),
-            _SettingsSection(
-              title: 'Security',
+            const SizedBox(height: 14),
+            if (user != null) _buildAccountCard(context, user),
+            _buildStorageCard(context, storageAsync),
+            _SettingsGroup(
+              title: 'Backup Settings',
               children: [
-                ListTile(
-                  leading: const Icon(Icons.pin),
-                  title: const Text('Change PIN'),
-                  onTap: () => _changePin(context, ref),
+                SwitchListTile(
+                  secondary: const Icon(Icons.autorenew_rounded),
+                  title: const Text('Automatic Backup'),
+                  subtitle: const Text(
+                    'Keep an up-to-date local backup automatically',
+                  ),
+                  value: autoBackup,
+                  onChanged: (enabled) {
+                    ref.read(autoBackupEnabledProvider.notifier).state =
+                        enabled;
+                    ref
+                        .read(databaseProvider)
+                        .saveAppSetting('autoBackupEnabled', '$enabled');
+                  },
                 ),
                 ListTile(
-                  leading: const Icon(Icons.fingerprint),
-                  title: const Text('Biometric unlock'),
-                  subtitle: Text(
-                    biometricEnabled
-                        ? 'Enabled on this device'
-                        : 'Fingerprint or face where supported',
+                  leading: const Icon(Icons.backup_outlined),
+                  title: const Text('Backup & Restore Manager'),
+                  subtitle: const Text(
+                    'Manual backup, selective file backup & cloud export',
                   ),
-                  trailing: Switch(
-                    value: biometricEnabled,
-                    onChanged: (enabled) =>
-                        _toggleBiometric(context, ref, enabled),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const BackupScreen(),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            _SettingsGroup(
+              title: 'AppLock Settings',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.lock_person_outlined),
+                  title: const Text('Configure AppLock & Protected Apps'),
+                  subtitle: Text(
+                    '${appLockCfg.lockedPackages.length} locked app(s) • Method: ${appLockCfg.lockMethod.toUpperCase()}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const AppLockScreen(showAppBar: true),
+                    ),
                   ),
                 ),
                 ListTile(
                   leading: const Icon(Icons.timer_outlined),
-                  title: const Text('Auto-lock timeout'),
+                  title: const Text('Auto-lock Timeout'),
                   trailing: DropdownButton<int>(
                     value: timeout,
                     items: const [1, 5, 15, 30]
                         .map(
                           (v) => DropdownMenuItem(
                             value: v,
-                            child: Text(v == 1 ? '1 minute' : '$v minutes'),
+                            child: Text(v == 1 ? '1 min' : '$v mins'),
                           ),
                         )
                         .toList(),
-                    onChanged: (value) {
-                      final minutes = value ?? 1;
-                      ref.read(autoLockMinutesProvider.notifier).state =
-                          minutes;
-                      _saveSetting(ref, 'autoLockMinutes', '$minutes');
+                    onChanged: (val) {
+                      final m = val ?? 1;
+                      ref.read(autoLockMinutesProvider.notifier).state = m;
+                      ref
+                          .read(databaseProvider)
+                          .saveAppSetting('autoLockMinutes', '$m');
                     },
                   ),
                 ),
               ],
             ),
-            _SettingsSection(
-              title: 'Appearance',
+            _SettingsGroup(
+              title: 'Theme Settings',
               children: [
-                ListTile(
-                  leading: const Icon(Icons.palette_outlined),
-                  title: const Text('Theme'),
-                  trailing: DropdownButton<ThemeModeSetting>(
-                    value: theme,
-                    items: const [
-                      DropdownMenuItem(
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
+                  child: SegmentedButton<ThemeModeSetting>(
+                    segments: const [
+                      ButtonSegment(
                         value: ThemeModeSetting.system,
-                        child: Text('System'),
+                        icon: Icon(Icons.brightness_auto_rounded),
+                        label: Text('System'),
                       ),
-                      DropdownMenuItem(
+                      ButtonSegment(
                         value: ThemeModeSetting.light,
-                        child: Text('Light'),
+                        icon: Icon(Icons.light_mode_outlined),
+                        label: Text('Light'),
                       ),
-                      DropdownMenuItem(
+                      ButtonSegment(
                         value: ThemeModeSetting.dark,
-                        child: Text('Dark'),
+                        icon: Icon(Icons.dark_mode_outlined),
+                        label: Text('Dark'),
                       ),
                     ],
-                    onChanged: (value) {
-                      final mode = value ?? ThemeModeSetting.system;
+                    selected: {theme},
+                    onSelectionChanged: (sel) {
+                      final mode = sel.first;
                       ref.read(themeModeProvider.notifier).state = mode;
-                      _saveSetting(ref, 'theme', mode.name);
+                      ref
+                          .read(databaseProvider)
+                          .saveAppSetting('theme', mode.name);
                     },
                   ),
                 ),
               ],
             ),
-            _SettingsSection(
-              title: 'Backup & restore',
+            _SettingsGroup(
+              title: 'Privacy Settings',
               children: [
-                ListTile(
-                  leading: const Icon(Icons.backup_outlined),
-                  title: const Text('Create encrypted backup'),
-                  subtitle: const Text('Save a complete .pvault archive'),
-                  onTap: () => _createBackup(context, ref),
+                SwitchListTile(
+                  secondary: const Icon(Icons.screenshot_monitor_rounded),
+                  title: const Text('Block Screenshots in App'),
+                  subtitle: const Text(
+                    'Enable Android FLAG_SECURE window protection',
+                  ),
+                  value: _blockScreenshots,
+                  onChanged: _toggleScreenshotBlock,
                 ),
                 ListTile(
-                  leading: const Icon(Icons.restore),
-                  title: const Text('Restore backup'),
+                  leading: const Icon(Icons.folder_special_outlined),
+                  title: const Text('Device Document Auto-Scan Access'),
                   subtitle: const Text(
-                    'Existing data is replaced only after confirmation',
+                    'Grant All-Files access on Android 11+ to auto-discover PDFs & Office docs outside MediaStore',
                   ),
-                  onTap: () => _restoreBackup(context, ref),
+                  trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+                  onTap: () {
+                    ref
+                        .read(nativeBridgeProvider)
+                        .openAllFilesAccessSettings();
+                  },
                 ),
               ],
             ),
-            _SettingsSection(
-              title: 'Privacy',
-              children: const [
+            _SettingsGroup(
+              title: 'About Application',
+              children: [
                 ListTile(
-                  leading: Icon(Icons.privacy_tip_outlined),
-                  title: Text('About & privacy'),
-                  subtitle: Text(
-                    'PrivateVault works offline. No analytics, ads, accounts, or cloud sync.',
+                  leading: const Icon(Icons.info_outline_rounded),
+                  title: const Text('TrackPro Vault • Version 1.0.0'),
+                  subtitle: const Text(
+                    'Material 3 Document & Image Manager, AES-256-GCM Encrypted Backup & Android AppLock Suite.',
                   ),
+                  onTap: () {
+                    showAboutDialog(
+                      context: context,
+                      applicationName: 'TrackPro Vault',
+                      applicationVersion: '1.0.0',
+                      applicationIcon: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.asset(
+                          'assets/icons/app_icon.png',
+                          width: 48,
+                          height: 48,
+                          errorBuilder: (_, _, _) =>
+                              const Icon(Icons.shield_rounded, size: 40),
+                        ),
+                      ),
+                      children: const [
+                        Text(
+                          'All documents, thumbnails, credentials, and backups are stored securely on-device with PBKDF2 / Argon2id key derivation and AES-256-GCM authenticated encryption.',
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ],
             ),
@@ -155,448 +311,301 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
   }
+
+  Widget _buildAccountCard(BuildContext context, UserRow user) {
+    final initials = user.fullName.trim().isNotEmpty
+        ? user.fullName
+              .trim()
+              .split(RegExp(r'\s+'))
+              .take(2)
+              .map((w) => w[0].toUpperCase())
+              .join()
+        : user.username[0].toUpperCase();
+    return LiquidGlassCard(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(14),
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const ProfileScreen()),
+      ),
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 26,
+            backgroundColor: Color(user.avatarColor),
+            child: Text(
+              initials,
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  user.fullName,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  '${user.email} • @${user.username}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          const Icon(Icons.chevron_right_rounded),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStorageCard(
+    BuildContext context,
+    AsyncValue<DeviceStorageBreakdown> storageAsync,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    return LiquidGlassCard(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.storage_rounded, color: scheme.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Storage Management',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Refresh storage usage',
+                onPressed: () => ref
+                    .read(storageRefreshRevisionProvider.notifier)
+                    .update((v) => v + 1),
+                icon: const Icon(Icons.refresh_rounded, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          storageAsync.when(
+            loading: () => const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+            error: (e, _) => Text('Could not read storage metrics: $e'),
+            data: (stats) {
+              final deviceRatio = stats.deviceTotalBytes > 0
+                  ? (stats.deviceUsedBytes / stats.deviceTotalBytes).clamp(
+                      0.0,
+                      1.0,
+                    )
+                  : 0.0;
+              final appBase = stats.appTotalBytes > 0 ? stats.appTotalBytes : 1;
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Device Storage',
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        stats.deviceTotalBytes > 0
+                            ? '${formatBytes(stats.deviceUsedBytes)} / ${formatBytes(stats.deviceTotalBytes)}'
+                            : 'App: ${formatBytes(stats.appTotalBytes)}',
+                        style: Theme.of(context).textTheme.labelMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: LinearProgressIndicator(
+                      value: deviceRatio,
+                      minHeight: 10,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 16,
+                    runSpacing: 4,
+                    children: [
+                      _metricLabel(
+                        'Total',
+                        formatBytes(stats.deviceTotalBytes),
+                      ),
+                      _metricLabel('Used', formatBytes(stats.deviceUsedBytes)),
+                      _metricLabel(
+                        'Available',
+                        formatBytes(stats.deviceAvailableBytes),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+                  Text(
+                    'App Storage Breakdown (${formatBytes(stats.appTotalBytes)})',
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _storageBarRow(
+                    label: 'Documents',
+                    bytes: stats.documentsBytes,
+                    ratio: (stats.documentsBytes / appBase).clamp(0.0, 1.0),
+                    color: const Color(0xFF3D6CB9),
+                  ),
+                  _storageBarRow(
+                    label: 'Images',
+                    bytes: stats.imagesBytes,
+                    ratio: (stats.imagesBytes / appBase).clamp(0.0, 1.0),
+                    color: const Color(0xFF2B8A6E),
+                  ),
+                  _storageBarRow(
+                    label: 'Backups',
+                    bytes: stats.backupsBytes,
+                    ratio: (stats.backupsBytes / appBase).clamp(0.0, 1.0),
+                    color: const Color(0xFF7B5EA7),
+                  ),
+                  _storageBarRow(
+                    label: 'Cache & Thumbnails',
+                    bytes: stats.cacheBytes,
+                    ratio: (stats.cacheBytes / appBase).clamp(0.0, 1.0),
+                    color: const Color(0xFFD07A3A),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: _clearingCache ? null : _clearCache,
+                        icon: const Icon(
+                          Icons.cleaning_services_outlined,
+                          size: 18,
+                        ),
+                        label: Text(
+                          _clearingCache ? 'Clearing...' : 'Clear Cache',
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _confirmClearRecent,
+                        icon: const Icon(Icons.history_rounded, size: 18),
+                        label: const Text('Clear Recent'),
+                      ),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _metricLabel(String title, String value) {
+    return Text(
+      '$title: $value',
+      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+    );
+  }
+
+  Widget _storageBarRow({
+    required String label,
+    required int bytes,
+    required double ratio,
+    required Color color,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: color,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(label, style: const TextStyle(fontSize: 13)),
+                ],
+              ),
+              Text(
+                formatBytes(bytes),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: bytes == 0 ? 0.0 : ratio.clamp(0.03, 1.0),
+              minHeight: 6,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
-class _SettingsSection extends StatelessWidget {
-  const _SettingsSection({required this.title, required this.children});
+class _SettingsGroup extends StatelessWidget {
+  const _SettingsGroup({required this.title, required this.children});
+
   final String title;
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => LiquidGlassCard(
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: EdgeInsets.zero,
-    borderRadius: 24,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-          child: Text(title, style: Theme.of(context).textTheme.titleMedium),
-        ),
-        ...children,
-      ],
-    ),
-  );
-}
-
-Future<void> _toggleBiometric(
-  BuildContext context,
-  WidgetRef ref,
-  bool enabled,
-) async {
-  final auth = LocalAuthentication();
-  final supported =
-      await auth.canCheckBiometrics && await auth.isDeviceSupported();
-  if (enabled && supported) {
-    final authenticated = await auth.authenticate(
-      localizedReason: 'Enable biometric unlock for PrivateVault',
-      biometricOnly: true,
-    );
-    if (!authenticated) return;
-  }
-  if (enabled && !supported) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No supported biometric is available on this device'),
-        ),
-      );
-    }
-    return;
-  }
-  ref.read(biometricUnlockProvider.notifier).state = enabled;
-  await _saveSetting(ref, 'biometricUnlock', '$enabled');
-  if (!context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(
-        enabled ? 'Biometric unlock enabled' : 'Biometric unlock disabled',
-      ),
-    ),
-  );
-}
-
-Future<void> _saveSetting(WidgetRef ref, String key, String value) =>
-    ref.read(databaseProvider).saveAppSetting(key, value);
-
-Future<void> _changePin(BuildContext context, WidgetRef ref) async {
-  final oldPin = TextEditingController();
-  final newPin = TextEditingController();
-  final confirm = TextEditingController();
-  final result = await showDialog<bool>(
-    context: context,
-    builder: (_) => AlertDialog(
-      title: const Text('Change PIN'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
+  Widget build(BuildContext context) {
+    return LiquidGlassCard(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: EdgeInsets.zero,
+      borderRadius: 22,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextField(
-            controller: oldPin,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'Current PIN'),
-          ),
-          TextField(
-            controller: newPin,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'New PIN'),
-          ),
-          TextField(
-            controller: confirm,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'Confirm new PIN'),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, true),
-          child: const Text('Change'),
-        ),
-      ],
-    ),
-  );
-  if (result != true) return;
-  if (newPin.text.length < 6 ||
-      !RegExp(r'^\d+$').hasMatch(newPin.text) ||
-      newPin.text != confirm.text) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'New PIN must contain at least 6 digits and match confirmation',
-          ),
-        ),
-      );
-    }
-    return;
-  }
-  final ok = await ref
-      .read(vaultSecurityProvider)
-      .changePin(oldPin.text, newPin.text);
-  if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(ok ? 'PIN changed' : 'Current PIN was incorrect')),
-    );
-  }
-}
-
-Future<String?> _askPassword(
-  BuildContext context, {
-  required String title,
-  bool confirmPassword = true,
-}) => showDialog<String>(
-  context: context,
-  builder: (_) =>
-      _BackupPasswordDialog(title: title, confirmPassword: confirmPassword),
-);
-
-class _BackupPasswordDialog extends StatefulWidget {
-  const _BackupPasswordDialog({
-    required this.title,
-    required this.confirmPassword,
-  });
-
-  final String title;
-  final bool confirmPassword;
-
-  @override
-  State<_BackupPasswordDialog> createState() => _BackupPasswordDialogState();
-}
-
-class _BackupPasswordDialogState extends State<_BackupPasswordDialog> {
-  final _password = TextEditingController();
-  final _confirm = TextEditingController();
-  bool _showError = false;
-
-  @override
-  void dispose() {
-    _password.dispose();
-    _confirm.dispose();
-    super.dispose();
-  }
-
-  void _continue() {
-    final valid =
-        _password.text.length >= 12 &&
-        (!widget.confirmPassword || _password.text == _confirm.text);
-    if (!valid) {
-      setState(() => _showError = true);
-      return;
-    }
-    Navigator.pop(context, _password.text);
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: Text(widget.title),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        TextField(
-          controller: _password,
-          obscureText: true,
-          decoration: const InputDecoration(labelText: 'Backup password'),
-        ),
-        if (widget.confirmPassword)
-          TextField(
-            controller: _confirm,
-            obscureText: true,
-            decoration: const InputDecoration(labelText: 'Confirm password'),
-          ),
-        if (_showError)
-          const Padding(
-            padding: EdgeInsets.only(top: 8),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
             child: Text(
-              'Use at least 12 characters and make sure the values match.',
+              title,
+              style: Theme.of(
+                context,
+              ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
             ),
           ),
-      ],
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
-      ),
-      FilledButton(onPressed: _continue, child: const Text('Continue')),
-    ],
-  );
-}
-
-Future<void> _createBackup(BuildContext context, WidgetRef ref) async {
-  final password = await _askPassword(
-    context,
-    title: 'Create encrypted backup',
-  );
-  if (password == null) return;
-  if (!context.mounted) return;
-  var progressOpen = false;
-  showDialog<void>(
-    context: context,
-    barrierDismissible: false,
-    builder: (_) => const AlertDialog(
-      content: Row(
-        children: [
-          CircularProgressIndicator(),
-          SizedBox(width: 16),
-          Text('Encrypting backup...'),
-        ],
-      ),
-    ),
-  );
-  progressOpen = true;
-  try {
-    final service = BackupService(
-      ref.read(databaseProvider),
-      ref.read(vaultSecurityProvider),
-    );
-    final bytes = await service.createArchive(password);
-    await service.previewArchive(bytes, password);
-    final saveUri = await FilePicker.saveFile(
-      dialogTitle: 'Save PrivateVault backup',
-      fileName: 'private_vault_${DateTime.now().millisecondsSinceEpoch}.pvault',
-      bytes: bytes,
-    );
-    if (!context.mounted) return;
-    Navigator.of(context, rootNavigator: true).pop();
-    progressOpen = false;
-    if (saveUri != null && context.mounted) {
-      await showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Backup complete'),
-          content: Text(
-            'Encrypted archive verified and exported.\nSize: ${(bytes.length / 1024).toStringAsFixed(1)} KB',
-          ),
-        ),
-      );
-    } else if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Backup export cancelled; no file was saved'),
-        ),
-      );
-    }
-  } catch (error) {
-    if (progressOpen && context.mounted) {
-      Navigator.of(context, rootNavigator: true).pop();
-    }
-    if (context.mounted) {
-      final message = error.toString().contains('No Activity found')
-          ? 'No file manager app is available on this device'
-          : 'Backup failed: $error';
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    }
-  }
-}
-
-Future<void> _restoreBackup(BuildContext context, WidgetRef ref) async {
-  NativeImportedFile? picked;
-  try {
-    picked = await NativeFileImportService().pickBackupFile();
-  } catch (error) {
-    if (context.mounted) {
-      final message = error.toString().contains('No Activity found')
-          ? 'No file manager app is available on this device'
-          : 'Could not open backup picker: $error';
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    }
-    return;
-  }
-  if (picked == null) return;
-  if (!picked.originalName.toLowerCase().endsWith('.pvault')) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please select a .pvault backup file')),
-      );
-    }
-    return;
-  }
-  if (!context.mounted) return;
-  final password = await _askPassword(
-    context,
-    title: 'Restore encrypted backup',
-    confirmPassword: false,
-  );
-  if (password == null) return;
-  if (!context.mounted) return;
-  late final Uint8List bytes;
-  try {
-    final directory = await getApplicationDocumentsDirectory();
-    bytes = await File(
-      p.join(directory.path, picked.relativePath),
-    ).readAsBytes();
-  } catch (error) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not read the selected backup: $error')),
-      );
-    }
-    return;
-  }
-  if (!context.mounted) return;
-  final service = BackupService(
-    ref.read(databaseProvider),
-    ref.read(vaultSecurityProvider),
-  );
-  var progressOpen = false;
-  try {
-    if (!context.mounted) return;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('Verifying backup...'),
-          ],
-        ),
-      ),
-    );
-    progressOpen = true;
-    final preview = await service.previewArchive(bytes, password);
-    if (context.mounted) {
-      Navigator.of(context, rootNavigator: true).pop();
-      progressOpen = false;
-    }
-    if (!context.mounted) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Restore this backup?'),
-        content: Text(
-          '${preview.documents} documents\n${preview.folders} folders\n${preview.passwords} password entries\n\nExisting app data will be replaced.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Restore'),
-          ),
+          ...children,
         ],
       ),
     );
-    if (confirmed != true) return;
-    if (!context.mounted) return;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('Restoring files...'),
-          ],
-        ),
-      ),
-    );
-    progressOpen = true;
-    await service.restoreArchive(bytes, password);
-    ref.read(vaultRevisionProvider.notifier).update((value) => value + 1);
-    if (context.mounted) {
-      Navigator.of(context, rootNavigator: true).pop();
-      progressOpen = false;
-      await _reloadSettings(ref);
-    }
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Restore completed successfully')),
-      );
-    }
-  } catch (error) {
-    if (progressOpen && context.mounted) {
-      Navigator.of(context, rootNavigator: true).pop();
-    }
-    if (context.mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Restore failed: $error')));
-    }
-  }
-}
-
-Future<void> _reloadSettings(WidgetRef ref) async {
-  ref.read(themeModeProvider.notifier).state = ThemeModeSetting.system;
-  ref.read(autoLockMinutesProvider.notifier).state = 1;
-  ref.read(biometricUnlockProvider.notifier).state = false;
-  final rows = await ref
-      .read(databaseProvider)
-      .customSelect('SELECT key, value FROM app_settings')
-      .get();
-  for (final row in rows) {
-    final key = row.read<String>('key');
-    final value = row.read<String>('value');
-    if (key == 'theme') {
-      ref.read(themeModeProvider.notifier).state = ThemeModeSetting.values
-          .firstWhere(
-            (setting) => setting.name == value,
-            orElse: () => ThemeModeSetting.system,
-          );
-    } else if (key == 'autoLockMinutes') {
-      final minutes = int.tryParse(value);
-      if (minutes != null && minutes > 0) {
-        ref.read(autoLockMinutesProvider.notifier).state = minutes;
-      }
-    } else if (key == 'biometricUnlock') {
-      ref.read(biometricUnlockProvider.notifier).state = value == 'true';
-    }
   }
 }

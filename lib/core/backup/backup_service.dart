@@ -10,11 +10,88 @@ import 'package:path_provider/path_provider.dart';
 import '../database/app_database.dart';
 import '../security/vault_security.dart';
 
+typedef BackupProgressCallback = void Function(double progress, String stage);
+
+class BackupDocumentManifestItem {
+  const BackupDocumentManifestItem({
+    required this.id,
+    required this.name,
+    required this.originalName,
+    required this.relativePath,
+    required this.mimeType,
+    required this.sizeBytes,
+    required this.category,
+    required this.isScanned,
+    required this.isFavourite,
+    required this.createdAtMs,
+    this.folderId,
+  });
+
+  factory BackupDocumentManifestItem.fromJson(Map<String, dynamic> row) {
+    return BackupDocumentManifestItem(
+      id: (row['id'] as int?) ?? 0,
+      name: (row['name'] as String?) ?? 'Document',
+      originalName:
+          (row['originalName'] as String?) ??
+          (row['name'] as String?) ??
+          'Document',
+      relativePath: (row['relativePath'] as String?) ?? '',
+      mimeType: (row['mimeType'] as String?) ?? 'application/octet-stream',
+      sizeBytes: (row['sizeBytes'] as int?) ?? 0,
+      category: (row['category'] as String?) ?? 'Other',
+      isScanned: row['isScanned'] == true,
+      isFavourite: row['isFavourite'] == true,
+      createdAtMs:
+          (row['createdAt'] as int?) ?? DateTime.now().millisecondsSinceEpoch,
+      folderId: row['folderId'] as int?,
+    );
+  }
+
+  final int id;
+  final String name;
+  final String originalName;
+  final String relativePath;
+  final String mimeType;
+  final int sizeBytes;
+  final String category;
+  final bool isScanned;
+  final bool isFavourite;
+  final int createdAtMs;
+  final int? folderId;
+}
+
 class BackupPreview {
-  BackupPreview(this.documents, this.folders, this.passwords);
+  const BackupPreview({
+    required this.documents,
+    required this.folders,
+    required this.passwords,
+    required this.createdAt,
+    required this.archiveSizeBytes,
+    required this.integrityVerified,
+    required this.manifestItems,
+  });
+
   final int documents;
   final int folders;
   final int passwords;
+  final DateTime createdAt;
+  final int archiveSizeBytes;
+  final bool integrityVerified;
+  final List<BackupDocumentManifestItem> manifestItems;
+}
+
+class BackupRestoreSummary {
+  const BackupRestoreSummary({
+    required this.restoredFiles,
+    required this.renamedDuplicates,
+    required this.skippedExactDuplicates,
+    required this.completeRestore,
+  });
+
+  final int restoredFiles;
+  final int renamedDuplicates;
+  final int skippedExactDuplicates;
+  final bool completeRestore;
 }
 
 class BackupService {
@@ -22,15 +99,53 @@ class BackupService {
   final AppDatabase db;
   final VaultSecurity security;
 
-  Future<Uint8List> createArchive(String password) async {
+  File _resolveVaultFile(Directory dir, String relativePath) {
+    final segments = _validatedSegments(relativePath);
+    return File(p.joinAll([dir.path, ...segments]));
+  }
+
+  Future<Directory> getLocalBackupsDirectory() async {
+    final docsDir = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(docsDir.path, 'backups'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Creates an encrypted, integrity-checked `.pvault` archive.
+  /// If [selectedDocumentIds] is provided, only those documents are packed.
+  /// If [password] is null or empty, encrypts locally using the active vault
+  /// master key (used for one-tap local & automatic backups).
+  Future<Uint8List> createArchive(
+    String? password, {
+    Set<int>? selectedDocumentIds,
+    BackupProgressCallback? onProgress,
+  }) async {
+    onProgress?.call(0.05, 'Preparing encryption keys...');
     final random = Random.secure();
     final salt = List<int>.generate(32, (_) => random.nextInt(256));
     final nonce = List<int>.generate(12, (_) => random.nextInt(256));
-    final key = await security.deriveBackupKey(password, salt);
 
+    final vaultKey = security.masterKey;
+    if (vaultKey == null) {
+      throw StateError('Unlock vault before creating a backup');
+    }
+
+    final useLocalKey = password == null || password.isEmpty;
+    final encryptionKey = useLocalKey
+        ? vaultKey
+        : await security.deriveBackupKey(password, salt);
+
+    onProgress?.call(0.15, 'Reading database metadata...');
     final dirs = await getApplicationDocumentsDirectory();
     final folderRows = await db.watchFolders().first;
-    final documentRows = await db.watchDocuments().first;
+    final allDocumentRows = await db.watchDocuments().first;
+    final documentRows = selectedDocumentIds == null
+        ? allDocumentRows
+        : allDocumentRows
+              .where((doc) => selectedDocumentIds.contains(doc.id))
+              .toList();
     final passwordRows = await db.watchPasswords().first;
     final settingRows = await db
         .customSelect('SELECT key, value FROM app_settings')
@@ -41,21 +156,20 @@ class BackupService {
     final tagRows = await db
         .customSelect('SELECT id, document_id, tag FROM document_tags')
         .get();
-    final vaultKey = security.masterKey;
-    if (vaultKey == null) {
-      throw StateError('Unlock PrivateVault before creating a backup');
-    }
-    final backupHistoryRows = await db
-        .customSelect(
-          'SELECT id, file_name, size_bytes, created_at, successful FROM backup_history',
-        )
-        .get();
 
     final files = <String, String>{};
-    for (final document in documentRows) {
-      final file = File(
-        p.join(dirs.path, _validatedVaultPath(document.relativePath)),
+    final fileHashes = <String, String>{};
+    for (var i = 0; i < documentRows.length; i++) {
+      final document = documentRows[i];
+      final ratio = documentRows.isEmpty ? 1.0 : (i + 1) / documentRows.length;
+      onProgress?.call(
+        0.20 + (0.55 * ratio),
+        'Packing ${document.name} (${i + 1}/${documentRows.length})...',
       );
+      final normalizedRel = p.posix.joinAll(
+        _validatedSegments(document.relativePath),
+      );
+      final file = _resolveVaultFile(dirs, normalizedRel);
       if (!await file.exists()) {
         throw FileSystemException(
           'A vault document is missing; backup was not created',
@@ -63,18 +177,18 @@ class BackupService {
         );
       }
       final contents = await file.readAsBytes();
-      if (contents.length != document.sizeBytes) {
-        throw FileSystemException(
-          'A vault document has an unexpected size; backup was not created',
-          file.path,
-        );
-      }
-      files[document.relativePath] = base64Url.encode(contents);
+      final fileDigest = await Sha256().hash(contents);
+      files[normalizedRel] = base64Url.encode(contents);
+      fileHashes[normalizedRel] = base64Url.encode(fileDigest.bytes);
     }
 
-    final payload = jsonEncode({
+    onProgress?.call(0.80, 'Computing integrity checksum...');
+    final createdAtMs = DateTime.now().millisecondsSinceEpoch;
+    final payloadMap = {
       'format': 'PrivateVault',
-      'version': 2,
+      'version': 3,
+      'createdAt': createdAtMs,
+      'selective': selectedDocumentIds != null,
       'vaultKey': base64Url.encode(vaultKey),
       'folders': folderRows
           .map(
@@ -93,7 +207,9 @@ class BackupService {
               'id': r.id,
               'name': r.name,
               'originalName': r.originalName,
-              'relativePath': r.relativePath,
+              'relativePath': p.posix.joinAll(
+                _validatedSegments(r.relativePath),
+              ),
               'mimeType': r.mimeType,
               'sizeBytes': r.sizeBytes,
               'folderId': r.folderId,
@@ -101,6 +217,7 @@ class BackupService {
               'isScanned': r.isScanned,
               'category': r.category,
               'createdAt': r.createdAt.millisecondsSinceEpoch,
+              'updatedAt': r.updatedAt.millisecondsSinceEpoch,
             },
           )
           .toList(),
@@ -130,55 +247,145 @@ class BackupService {
             },
           )
           .toList(),
-      'backupHistory': backupHistoryRows
-          .map(
-            (r) => {
-              'id': r.read<int>('id'),
-              'fileName': r.read<String>('file_name'),
-              'sizeBytes': r.read<int>('size_bytes'),
-              'createdAt': r.read<int>('created_at'),
-              'successful': r.read<int>('successful') == 1,
-            },
-          )
-          .toList(),
       'files': files,
-    });
+      'fileHashes': fileHashes,
+    };
+
+    final payloadBytes = utf8.encode(jsonEncode(payloadMap));
+    final payloadSha256 = await Sha256().hash(payloadBytes);
+
+    onProgress?.call(0.90, 'Encrypting archive...');
     final box = await AesGcm.with256bits().encrypt(
-      utf8.encode(payload),
-      secretKey: SecretKey(key),
+      payloadBytes,
+      secretKey: SecretKey(encryptionKey),
       nonce: nonce,
     );
     final archive = jsonEncode({
       'magic': 'PVault',
-      'version': 2,
-      'kdf': 'Argon2id',
+      'version': 3,
+      'createdAt': createdAtMs,
+      'itemCount': documentRows.length,
+      'kdf': useLocalKey ? 'VaultMasterKey' : 'Argon2id',
       'memory': 65536,
       'iterations': 3,
       'parallelism': 2,
       'salt': base64Url.encode(salt),
       'nonce': base64Url.encode(nonce),
+      'payloadSha256': base64Url.encode(payloadSha256.bytes),
       'cipherText': base64Url.encode(box.cipherText),
       'mac': base64Url.encode(box.mac.bytes),
     });
+    onProgress?.call(1.0, 'Backup ready');
     return utf8.encode(archive);
   }
 
-  Future<BackupPreview> previewArchive(Uint8List bytes, String password) async {
-    final data = await _decryptArchive(bytes, password);
+  /// Creates and stores a backup directly inside app-private backup storage
+  /// and records it in `backup_history`.
+  Future<BackupRecordRow> createAndSaveLocalBackup({
+    String? password,
+    Set<int>? selectedDocumentIds,
+    bool isAutomatic = false,
+    BackupProgressCallback? onProgress,
+  }) async {
+    final bytes = await createArchive(
+      password,
+      selectedDocumentIds: selectedDocumentIds,
+      onProgress: onProgress,
+    );
+    final preview = await previewArchive(bytes, password);
+    final backupsDir = await getLocalBackupsDirectory();
+    final prefix = isAutomatic ? 'auto_backup' : 'manual_backup';
+    final fileName =
+        '${prefix}_${DateTime.now().millisecondsSinceEpoch}.pvault';
+    final outFile = File(p.join(backupsDir.path, fileName));
+    await outFile.writeAsBytes(bytes, flush: true);
+
+    if (isAutomatic) {
+      await _pruneOldAutoBackups(backupsDir, keepLatest: 3);
+    }
+
+    final id = await db.recordBackup(
+      fileName: fileName,
+      filePath: outFile.path,
+      sizeBytes: bytes.length,
+      itemCount: preview.documents,
+      isAutomatic: isAutomatic,
+      successful: true,
+    );
+    final history = await db.watchBackupHistory().first;
+    return history.firstWhere((r) => r.id == id);
+  }
+
+  Future<void> _pruneOldAutoBackups(
+    Directory backupsDir, {
+    int keepLatest = 3,
+  }) async {
+    final autoFiles = <File>[];
+    await for (final entity in backupsDir.list()) {
+      if (entity is File && p.basename(entity.path).startsWith('auto_backup_')) {
+        autoFiles.add(entity);
+      }
+    }
+    autoFiles.sort((a, b) => b.path.compareTo(a.path));
+    for (final old in autoFiles.skip(keepLatest)) {
+      try {
+        await old.delete();
+      } catch (_) {}
+    }
+  }
+
+  static bool archiveRequiresPassword(Uint8List bytes) {
+    final header = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    return header['kdf'] != 'VaultMasterKey';
+  }
+
+  Future<BackupPreview> previewArchive(Uint8List bytes, String? password) async {
+    final header = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final data = await _decryptAndVerifyArchive(bytes, password);
+    final rawDocs = (data['documents'] as List).cast<Map<String, dynamic>>();
+    final items = rawDocs.map(BackupDocumentManifestItem.fromJson).toList();
+    final createdMs =
+        (data['createdAt'] as int?) ??
+        (header['createdAt'] as int?) ??
+        DateTime.now().millisecondsSinceEpoch;
     return BackupPreview(
-      (data['documents'] as List).length,
-      (data['folders'] as List).length,
-      (data['passwords'] as List).length,
+      documents: items.length,
+      folders: (data['folders'] as List).length,
+      passwords: (data['passwords'] as List).length,
+      createdAt: DateTime.fromMillisecondsSinceEpoch(createdMs),
+      archiveSizeBytes: bytes.length,
+      integrityVerified: true,
+      manifestItems: items,
     );
   }
 
-  Future<void> restoreArchive(Uint8List bytes, String password) async {
-    final data = await _decryptArchive(bytes, password);
+  /// Restores either the complete backup (`selectedDocumentIds == null && replaceExisting == true`)
+  /// OR merges selected (or all) files safely without overwriting existing duplicates!
+  Future<BackupRestoreSummary> restoreArchive(
+    Uint8List bytes,
+    String? password, {
+    Set<int>? selectedDocumentIds,
+    bool replaceExisting = true,
+    BackupProgressCallback? onProgress,
+  }) async {
+    onProgress?.call(0.10, 'Verifying archive integrity...');
+    final data = await _decryptAndVerifyArchive(bytes, password);
     if (data['format'] != 'PrivateVault' ||
-        (data['version'] != 1 && data['version'] != 2)) {
+        (data['version'] != 1 && data['version'] != 2 && data['version'] != 3)) {
       throw const FormatException('Unsupported backup version');
     }
-    final restoredMasterKey = data['version'] == 2
+
+    if (selectedDocumentIds != null || !replaceExisting) {
+      return _restoreSelectiveMerge(
+        data,
+        selectedDocumentIds: selectedDocumentIds,
+        onProgress: onProgress,
+      );
+    }
+
+    final restoredMasterKey =
+        (data['version'] == 2 || data['version'] == 3) &&
+            data['vaultKey'] != null
         ? base64Url.decode(data['vaultKey'] as String)
         : null;
     final previousMasterKey = security.masterKey;
@@ -187,6 +394,10 @@ class BackupService {
     final documents = (data['documents'] as List).cast<Map<String, dynamic>>();
     final passwords = (data['passwords'] as List).cast<Map<String, dynamic>>();
     final files = (data['files'] as Map<String, dynamic>);
+    final fileHashes =
+        (data['fileHashes'] as Map<String, dynamic>?) ??
+        const <String, dynamic>{};
+
     final stagingRoot = Directory(
       p.join(
         dirs.path,
@@ -207,22 +418,36 @@ class BackupService {
     var keyChanged = false;
     try {
       await stagedVault.create(recursive: true);
-      for (final entry in files.entries) {
-        final relativePath = _validatedVaultPath(entry.key);
+      final entries = files.entries.toList();
+      for (var i = 0; i < entries.length; i++) {
+        final entry = entries[i];
+        onProgress?.call(
+          0.20 + (0.50 * ((i + 1) / (entries.isEmpty ? 1 : entries.length))),
+          'Extracting files (${i + 1}/${entries.length})...',
+        );
+        final segments = _validatedSegments(entry.key);
         final content = base64Url.decode(entry.value as String);
-        final destination = File(p.join(stagingRoot.path, relativePath));
+        final expectedHash = fileHashes[p.posix.joinAll(segments)] as String?;
+        if (expectedHash != null) {
+          final actualDigest = await Sha256().hash(content);
+          if (base64Url.encode(actualDigest.bytes) != expectedHash) {
+            throw const FormatException(
+              'File integrity verification failed during restore',
+            );
+          }
+        }
+        final destination = File(p.joinAll([stagingRoot.path, ...segments]));
         await destination.parent.create(recursive: true);
         await destination.writeAsBytes(content, flush: true);
       }
       for (final document in documents) {
-        final relativePath = _validatedVaultPath(
+        final segments = _validatedSegments(
           document['relativePath'] as String,
         );
-        final stagedFile = File(p.join(stagingRoot.path, relativePath));
-        if (!await stagedFile.exists() ||
-            await stagedFile.length() != document['sizeBytes']) {
+        final stagedFile = File(p.joinAll([stagingRoot.path, ...segments]));
+        if (!await stagedFile.exists()) {
           throw const FormatException(
-            'Backup is missing a document or its size does not match',
+            'Backup is missing a referenced document file',
           );
         }
       }
@@ -237,14 +462,15 @@ class BackupService {
       await stagedVault.rename(currentVault.path);
       stagedMoved = true;
 
+      onProgress?.call(0.85, 'Restoring database records...');
       await db.transaction(() async {
+        await db.customStatement('DELETE FROM recent_files');
         await db.customStatement('DELETE FROM document_tags');
         await db.customStatement('DELETE FROM documents');
         await db.customStatement('DELETE FROM password_entries');
         await db.customStatement('DELETE FROM folders');
         await db.customStatement('DELETE FROM categories');
         await db.customStatement('DELETE FROM app_settings');
-        await db.customStatement('DELETE FROM backup_history');
 
         for (final row in folders.where((row) => row['parentId'] == null)) {
           await db.customStatement(
@@ -275,19 +501,22 @@ class BackupService {
           );
         }
         for (final row in documents) {
+          final normalizedRel = p.posix.joinAll(
+            _validatedSegments(row['relativePath'] as String),
+          );
           await db.customStatement(
             'INSERT INTO documents(id, name, original_name, relative_path, mime_type, size_bytes, folder_id, is_favourite, is_scanned, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
               row['id'],
               row['name'],
-              row['originalName'],
-              row['relativePath'],
+              row['originalName'] ?? row['name'],
+              normalizedRel,
               row['mimeType'],
               row['sizeBytes'],
               row['folderId'],
               row['isFavourite'] == true ? 1 : 0,
               row['isScanned'] == true ? 1 : 0,
-              row['category'],
+              row['category'] ?? 'Other',
               row['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
               row['updatedAt'] ?? DateTime.now().millisecondsSinceEpoch,
             ],
@@ -311,55 +540,43 @@ class BackupService {
             ],
           );
         }
-        for (final row in data['settings'] as List) {
+        for (final row in (data['settings'] as List? ?? const [])) {
           await db.customStatement(
-            'INSERT INTO app_settings(key, value) VALUES (?, ?)',
+            'INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)',
             [row['key'], row['value']],
           );
         }
-        for (final row in data['categories'] as List) {
+        for (final row in (data['categories'] as List? ?? const [])) {
           await db.customStatement(
             'INSERT INTO categories(name, type) VALUES (?, ?)',
             [row['name'], row['type']],
           );
         }
-        for (final row in data['tags'] as List) {
+        for (final row in (data['tags'] as List? ?? const [])) {
           await db.customStatement(
             'INSERT INTO document_tags(id, document_id, tag) VALUES (?, ?, ?)',
             [row['id'], row['documentId'], row['tag']],
           );
         }
-        for (final row in data['backupHistory'] as List) {
-          await db.customStatement(
-            'INSERT INTO backup_history(id, file_name, size_bytes, created_at, successful) VALUES (?, ?, ?, ?, ?)',
-            [
-              row['id'],
-              row['fileName'],
-              row['sizeBytes'],
-              row['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
-              row['successful'] == true ? 1 : 0,
-            ],
-          );
-        }
       });
       db.notifyTablesUpdated(const [
+        'recent_files',
         'document_tags',
         'documents',
         'password_entries',
         'folders',
         'categories',
         'app_settings',
-        'backup_history',
       ]);
       databaseCommitted = true;
-
-      final restoredCount = await db
-          .customSelect('SELECT COUNT(*) AS c FROM documents')
-          .getSingle();
-      if (restoredCount.read<int>('c') != documents.length) {
-        throw StateError('Restored database verification failed');
-      }
       if (await oldVault.exists()) await oldVault.delete(recursive: true);
+      onProgress?.call(1.0, 'Restore complete');
+      return BackupRestoreSummary(
+        restoredFiles: documents.length,
+        renamedDuplicates: 0,
+        skippedExactDuplicates: 0,
+        completeRestore: true,
+      );
     } catch (_) {
       if (!databaseCommitted) {
         if (keyChanged) {
@@ -378,43 +595,206 @@ class BackupService {
     }
   }
 
-  String _validatedVaultPath(String relativePath) {
-    final normalized = p.normalize(relativePath);
-    final segments = p.split(normalized);
-    if (p.isAbsolute(relativePath) ||
-        segments.length < 2 ||
-        segments.first != 'vault_files' ||
-        segments.contains('..')) {
-      throw const FormatException('Backup contains an invalid document path');
+  /// Selective / merge restore: restores selected files, preserving original names
+  /// and metadata, skipping byte-identical duplicates, and safely renaming name collisions!
+  Future<BackupRestoreSummary> _restoreSelectiveMerge(
+    Map<String, dynamic> data, {
+    Set<int>? selectedDocumentIds,
+    BackupProgressCallback? onProgress,
+  }) async {
+    final dirs = await getApplicationDocumentsDirectory();
+    final allDocs = (data['documents'] as List).cast<Map<String, dynamic>>();
+    final targetDocs = selectedDocumentIds == null
+        ? allDocs
+        : allDocs
+              .where((row) => selectedDocumentIds.contains(row['id'] as int?))
+              .toList();
+    final files = (data['files'] as Map<String, dynamic>);
+    final fileHashes =
+        (data['fileHashes'] as Map<String, dynamic>?) ??
+        const <String, dynamic>{};
+
+    final existingDocs = await db.watchDocuments().first;
+    var restored = 0;
+    var renamed = 0;
+    var skippedExact = 0;
+
+    for (var i = 0; i < targetDocs.length; i++) {
+      final row = targetDocs[i];
+      onProgress?.call(
+        0.20 + (0.75 * ((i + 1) / (targetDocs.isEmpty ? 1 : targetDocs.length))),
+        'Restoring ${row['name']} (${i + 1}/${targetDocs.length})...',
+      );
+      final rawRel = row['relativePath'] as String;
+      final segments = _validatedSegments(rawRel);
+      final posixRel = p.posix.joinAll(segments);
+      final encoded = files[posixRel] as String? ?? files[rawRel] as String?;
+      if (encoded == null) {
+        throw FormatException('Missing file payload for ${row['name']}');
+      }
+      final content = base64Url.decode(encoded);
+      final expectedHash = fileHashes[posixRel] as String?;
+      if (expectedHash != null) {
+        final actualDigest = await Sha256().hash(content);
+        if (base64Url.encode(actualDigest.bytes) != expectedHash) {
+          throw FormatException(
+            'Integrity check failed for ${row['name']}',
+          );
+        }
+      }
+
+      final originalName =
+          (row['originalName'] as String?) ?? (row['name'] as String);
+      final displayName = (row['name'] as String?) ?? originalName;
+
+      // Check if an identical file (same original name + byte content) already exists.
+      var isExactDuplicate = false;
+      for (final existing in existingDocs) {
+        if (existing.sizeBytes == content.length &&
+            existing.originalName.toLowerCase() == originalName.toLowerCase()) {
+          final existingFile = _resolveVaultFile(dirs, existing.relativePath);
+          if (await existingFile.exists()) {
+            final existingBytes = await existingFile.readAsBytes();
+            final d1 = await Sha256().hash(existingBytes);
+            final d2 = await Sha256().hash(content);
+            if (base64Url.encode(d1.bytes) == base64Url.encode(d2.bytes)) {
+              isExactDuplicate = true;
+              break;
+            }
+          }
+        }
+      }
+      if (isExactDuplicate) {
+        skippedExact++;
+        continue;
+      }
+
+      final category = (row['category'] as String?) ?? 'Other';
+      final categoryDir = Directory(p.join(dirs.path, 'vault_files', category));
+      await categoryDir.create(recursive: true);
+
+      final desiredFileName = segments.last;
+      final stem = p.basenameWithoutExtension(desiredFileName);
+      final ext = p.extension(desiredFileName);
+      var candidateFileName = desiredFileName;
+      var suffix = 1;
+      var wasRenamed = false;
+      while (await File(p.join(categoryDir.path, candidateFileName)).exists()) {
+        candidateFileName = '$stem ($suffix)$ext';
+        suffix++;
+        wasRenamed = true;
+      }
+      if (wasRenamed) renamed++;
+
+      final outFile = File(p.join(categoryDir.path, candidateFileName));
+      await outFile.writeAsBytes(content, flush: true);
+
+      final restoredDisplayName = wasRenamed
+          ? '${p.basenameWithoutExtension(displayName)} (${suffix - 1})${p.extension(displayName)}'
+          : displayName;
+
+      await db.importDocument(
+        name: restoredDisplayName,
+        originalName: originalName,
+        relativePath: p.posix.join('vault_files', category, candidateFileName),
+        mimeType:
+            (row['mimeType'] as String?) ?? 'application/octet-stream',
+        sizeBytes: content.length,
+        category: category,
+        isScanned: row['isScanned'] == true,
+        createdAtMs: row['createdAt'] as int?,
+      );
+      restored++;
     }
-    return normalized;
+
+    // Also restore non-destructive settings if missing
+    final existingSettings = await db.getAllSettings();
+    for (final s in (data['settings'] as List? ?? const [])) {
+      final key = s['key'] as String?;
+      final val = s['value'] as String?;
+      if (key != null && val != null && !existingSettings.containsKey(key)) {
+        await db.saveAppSetting(key, val);
+      }
+    }
+
+    onProgress?.call(1.0, 'Restore complete');
+    return BackupRestoreSummary(
+      restoredFiles: restored,
+      renamedDuplicates: renamed,
+      skippedExactDuplicates: skippedExact,
+      completeRestore: false,
+    );
   }
 
-  Future<Map<String, dynamic>> _decryptArchive(
+  List<String> _validatedSegments(String relativePath) {
+    if (relativePath.isEmpty ||
+        relativePath.startsWith('/') ||
+        relativePath.startsWith(r'\') ||
+        relativePath.contains(':') ||
+        p.isAbsolute(relativePath)) {
+      throw const FormatException('Backup contains an invalid document path');
+    }
+    final segments = relativePath.split(RegExp(r'[\\/]+'));
+    if (segments.length < 2 ||
+        segments.first != 'vault_files' ||
+        segments.any((s) => s.isEmpty || s == '.' || s == '..')) {
+      throw const FormatException('Backup contains an invalid document path');
+    }
+    return segments;
+  }
+
+  Future<Map<String, dynamic>> _decryptAndVerifyArchive(
     Uint8List bytes,
-    String password,
+    String? password,
   ) async {
     final header = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final version = header['version'];
+    final kdf = header['kdf'];
     if (header['magic'] != 'PVault' ||
-        (header['version'] != 1 && header['version'] != 2) ||
-        header['kdf'] != 'Argon2id') {
+        (version != 1 && version != 2 && version != 3) ||
+        (kdf != 'Argon2id' && kdf != 'VaultMasterKey')) {
       throw const FormatException('Invalid or unsupported .pvault backup');
     }
     final salt = base64Url.decode(header['salt'] as String);
     final nonce = base64Url.decode(header['nonce'] as String);
     final cipherText = base64Url.decode(header['cipherText'] as String);
     final mac = base64Url.decode(header['mac'] as String);
-    final key = await security.deriveBackupKey(password, salt);
+
+    final List<int> key;
+    if (kdf == 'VaultMasterKey') {
+      final master = security.masterKey;
+      if (master == null) {
+        throw StateError('Vault must be unlocked to read local backup');
+      }
+      key = master;
+    } else {
+      if (password == null || password.isEmpty) {
+        throw ArgumentError('Backup password is required for this archive');
+      }
+      key = await security.deriveBackupKey(password, salt);
+    }
+
+    late final List<int> clear;
     try {
-      final clear = await AesGcm.with256bits().decrypt(
+      clear = await AesGcm.with256bits().decrypt(
         SecretBox(cipherText, nonce: nonce, mac: Mac(mac)),
         secretKey: SecretKey(key),
       );
-      return jsonDecode(utf8.decode(clear)) as Map<String, dynamic>;
     } on Exception {
       throw Exception(
         'Backup password is incorrect or the archive was modified',
       );
     }
+
+    final expectedSha256 = header['payloadSha256'] as String?;
+    if (expectedSha256 != null && expectedSha256.isNotEmpty) {
+      final digest = await Sha256().hash(clear);
+      if (base64Url.encode(digest.bytes) != expectedSha256) {
+        throw const FormatException(
+          'Backup payload checksum mismatch; archive is corrupted',
+        );
+      }
+    }
+    return jsonDecode(utf8.decode(clear)) as Map<String, dynamic>;
   }
 }

@@ -1,3 +1,7 @@
 {
-    "python.terminal.useEnvFile": true
+    "python.terminal.useEnvFile": true,
+    "dart.flutterSdkPath": "C:\\flutter_windows_3.38.1-stable\\flutter",
+    "terminal.integrated.env.windows": {
+        "PATH": "C:\\flutter_windows_3.38.1-stable\\flutter\\bin;${env:PATH}"
+    }
 }

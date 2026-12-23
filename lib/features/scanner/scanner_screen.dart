@@ -135,7 +135,11 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
             .importDocument(
               name: '$safeName.pdf',
               originalName: '$safeName.pdf',
-              relativePath: p.relative(output.path, from: dir.path),
+              relativePath: p.posix.join(
+                'vault_files',
+                'Scanned',
+                p.basename(output.path),
+              ),
               mimeType: 'application/pdf',
               sizeBytes: await output.length(),
               category: 'Scanned',
@@ -237,7 +241,11 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
           await db.importDocument(
             name: p.basename(file.path),
             originalName: p.basename(file.path),
-            relativePath: p.relative(file.path, from: dir.path),
+            relativePath: p.posix.join(
+              'vault_files',
+              'Scanned',
+              p.basename(file.path),
+            ),
             mimeType: 'image/jpeg',
             sizeBytes: await file.length(),
             category: 'Scanned',
@@ -327,8 +335,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
         child: Column(
           children: [
             Expanded(
-              child: AspectRatio(
-                aspectRatio: controller.value.aspectRatio,
+              child: Center(
                 child: CameraPreview(controller),
               ),
             ),

@@ -50,10 +50,15 @@ class NativeImportedFile {
 }
 
 class NativeFileImportResult {
-  const NativeFileImportResult({required this.files, required this.errors});
+  const NativeFileImportResult({
+    required this.files,
+    required this.errors,
+    this.cancelled = false,
+  });
 
   final List<NativeImportedFile> files;
   final List<String> errors;
+  final bool cancelled;
 }
 
 class NativeFileImportService {
@@ -81,7 +86,12 @@ class NativeFileImportService {
     final errors = rawErrors is List
         ? rawErrors.whereType<String>().toList()
         : <String>[];
-    return NativeFileImportResult(files: files, errors: errors);
+    final cancelled = response['cancelled'] == true;
+    return NativeFileImportResult(
+      files: files,
+      errors: errors,
+      cancelled: cancelled,
+    );
   }
 
   Future<NativeImportedFile?> pickBackupFile() async {
@@ -96,7 +106,7 @@ class NativeFileImportService {
     final imported = NativeImportedFile.fromMap(
       Map<Object?, Object?>.from(rawFiles.first as Map),
     );
-    _validateRelativePath(imported.relativePath);
+    _normalizeAndValidateSegments(imported.relativePath);
     return imported;
   }
 
@@ -127,21 +137,25 @@ class NativeFileImportService {
     int? folderId,
   }) async {
     final result = await pickAndImportFiles();
+    if (result.cancelled || result.files.isEmpty) {
+      return result;
+    }
     final directory = await getApplicationDocumentsDirectory();
     for (final imported in result.files) {
-      _validateRelativePath(imported.relativePath);
-      final storedFile = File(p.join(directory.path, imported.relativePath));
+      final segments = _normalizeAndValidateSegments(imported.relativePath);
+      final normalizedRelativePath = p.posix.joinAll(segments);
+      final storedFile = File(p.joinAll([directory.path, ...segments]));
       if (!await storedFile.exists() ||
           await storedFile.length() != imported.sizeBytes) {
         throw FileSystemException(
           'The imported file is not available in internal storage',
-          imported.relativePath,
+          normalizedRelativePath,
         );
       }
       await database.importDocument(
         name: imported.storedName,
         originalName: imported.originalName,
-        relativePath: imported.relativePath,
+        relativePath: normalizedRelativePath,
         mimeType: imported.mimeType,
         sizeBytes: imported.sizeBytes,
         category: imported.category,
@@ -151,12 +165,20 @@ class NativeFileImportService {
     return result;
   }
 
-  void _validateRelativePath(String relativePath) {
+  List<String> _normalizeAndValidateSegments(String relativePath) {
     if (relativePath.isEmpty ||
-        p.isAbsolute(relativePath) ||
-        p.split(relativePath).contains('..') ||
-        !relativePath.startsWith('vault_files${p.separator}')) {
+        relativePath.startsWith('/') ||
+        relativePath.startsWith(r'\') ||
+        relativePath.contains(':') ||
+        p.isAbsolute(relativePath)) {
       throw const FormatException('Native import returned an unsafe path');
     }
+    final segments = relativePath.split(RegExp(r'[\\/]+'));
+    if (segments.length < 2 ||
+        segments.first != 'vault_files' ||
+        segments.any((s) => s.isEmpty || s == '.' || s == '..')) {
+      throw const FormatException('Native import returned an unsafe path');
+    }
+    return segments;
   }
 }

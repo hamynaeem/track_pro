@@ -1,29 +1,25 @@
-# PrivateVault
+# TrackPro Vault
 
-PrivateVault is an offline Flutter vault for private documents and password records.
+TrackPro Vault is a comprehensive Material 3 Flutter & Android application combining secure user authentication, automatic device document & image management, PDF/image thumbnail caching, an in-app multi-format document viewer, native Android AppLock enforcement, and AES-256-GCM encrypted backup & restore.
 
-## Features
+## Core Modules
 
-- Import common image, PDF, Office, text, and OpenDocument files through the system file picker.
-- Keep imported documents in app-private storage with SQLite metadata and folder organization.
-- View PDFs in-app; open other document formats with an installed compatible application.
-- Capture multi-page scans, automatically crop clear page/background boundaries on-device, and save private PDFs.
-- Create, rename, nest, and delete folders, and move documents between folders.
-- Store password records encrypted at rest using an AES-GCM key held in Android Keystore-backed secure storage.
-- Export and restore versioned `.pvault` archives encrypted with AES-256-GCM and an Argon2id-derived backup password.
+1. **User Authentication**: Sign Up, Login, Remember Session (`FlutterSecureStorage` + PBKDF2-HMAC-SHA256 salted password hashing), input validation, Profile & Account Settings, Password Change, and Logout.
+2. **Document & Image Manager**: Automatic device storage scanning (`MediaStore` + public `Downloads`/`Documents`), SAF multi-file import, camera document scanner with auto-crop, responsive List & Grid views, real-time Search, Sorting (Name, Size, Date), and Type/Folder filtering.
+3. **Select & Select All**: Individual & multi-select checkboxes, Select All / Deselect All, live selected counter, Bulk Delete with confirmation, Bulk Download to `Downloads/TrackPro`, Bulk Update/Move, Bulk Share, Bulk Backup, and Selective Restore.
+4. **In-App Document Viewer**: Smooth `PdfViewPinch` PDF viewer with page indicator, `PhotoView` pinch-to-zoom image viewer, in-app `.txt`/`.md`/`.csv`/`.json`/`.docx`/`.odt` text preview, one-tap Download & Share, and graceful error handling.
+5. **PDF & Image Thumbnails**: Serialized native PDF first-page rendering (`pdfx`), background isolate image resizing (`image`), memory + disk caching, and color-coded format icons.
+6. **AppLock (Android Native)**: Foreground app monitoring via Android `UsageStatsManager` (`PACKAGE_USAGE_STATS`) and instant full-screen `TYPE_APPLICATION_OVERLAY` lock screen supporting **PIN**, **3x3 Pattern Lock**, and **Biometric Authentication** (`BiometricPrompt`), with explicit permission verification and screen-off/app-switch re-arming.
+7. **Backup & Restore**: Manual & Automatic backups, individual file or Select All backup, live progress indicator, SHA-256 + AES-256-GCM integrity verification, Complete Restore or Selective File Restore with safe duplicate handling, and local/cloud SAF export.
+8. **Storage Management & Settings**: Real-time `StatFs` device Total/Used/Available storage and App/Documents/Images/Backups/Cache breakdown with visual progress bars, Clear Cache, Clear Recent (preserves original files), Theme, Privacy, AppLock, and Backup settings.
 
-Backup passwords are independent from the app PIN. Keep the backup password safe; there is no cloud recovery service.
-
-## Development
+## Build & Verify
 
 ```shell
 flutter pub get
-dart format .
 flutter analyze
 flutter test
 flutter build apk --release
 ```
 
-The Android release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
-
-SAF import/export, camera capture, PDF rendering, biometrics, and backup restore should be tested on a physical Android device or emulator in addition to automated tests.
+Release Android APK output: `build/app/outputs/flutter-apk/app-release.apk`

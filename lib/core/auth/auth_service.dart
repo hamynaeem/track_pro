@@ -1,0 +1,330 @@
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import '../database/app_database.dart';
+
+class AuthValidationException implements Exception {
+  const AuthValidationException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+abstract class SessionStorage {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+class SecureSessionStorage implements SessionStorage {
+  const SecureSessionStorage([this._storage = const FlutterSecureStorage()]);
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+
+  @override
+  Future<void> delete(String key) => _storage.delete(key: key);
+}
+
+class InMemorySessionStorage implements SessionStorage {
+  final Map<String, String> _map = {};
+
+  @override
+  Future<String?> read(String key) async => _map[key];
+
+  @override
+  Future<void> write(String key, String value) async => _map[key] = value;
+
+  @override
+  Future<void> delete(String key) async => _map.remove(key);
+}
+
+class AuthService {
+  AuthService({
+    required this.db,
+    SessionStorage? sessionStorage,
+  }) : _sessionStorage = sessionStorage ?? const SecureSessionStorage();
+
+  final AppDatabase db;
+  final SessionStorage _sessionStorage;
+  final Random _random = Random.secure();
+
+  static const String _rememberedUserIdKey = 'trackpro_remembered_user_id';
+  static const String _rememberedTokenKey = 'trackpro_remembered_session_token';
+  static const int _pbkdf2Iterations = 60000;
+
+  static String? validateFullName(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return 'Full name is required';
+    if (trimmed.length < 2) return 'Full name must be at least 2 characters';
+    if (trimmed.length > 80) return 'Full name is too long';
+    return null;
+  }
+
+  static String? validateUsername(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return 'Username is required';
+    if (trimmed.length < 3) return 'Username must be at least 3 characters';
+    if (trimmed.length > 32) return 'Username must be under 32 characters';
+    if (!RegExp(r'^[a-zA-Z0-9_.-]+$').hasMatch(trimmed)) {
+      return 'Use only letters, numbers, dots, hyphens, or underscores';
+    }
+    return null;
+  }
+
+  static String? validateEmail(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return 'Email address is required';
+    final emailRegex = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$');
+    if (!emailRegex.hasMatch(trimmed)) {
+      return 'Enter a valid email address';
+    }
+    return null;
+  }
+
+  static String? validatePassword(String? value) {
+    final raw = value ?? '';
+    if (raw.isEmpty) return 'Password is required';
+    if (raw.length < 6) return 'Password must be at least 6 characters';
+    if (!RegExp(r'[A-Za-z]').hasMatch(raw) || !RegExp(r'[0-9]').hasMatch(raw)) {
+      return 'Password must contain at least one letter and one number';
+    }
+    return null;
+  }
+
+  Future<UserRow> signUp({
+    required String fullName,
+    required String username,
+    required String email,
+    required String password,
+    required String confirmPassword,
+    bool rememberSession = true,
+  }) async {
+    await db.initialize();
+    final nameErr = validateFullName(fullName);
+    if (nameErr != null) throw AuthValidationException(nameErr);
+    final userErr = validateUsername(username);
+    if (userErr != null) throw AuthValidationException(userErr);
+    final emailErr = validateEmail(email);
+    if (emailErr != null) throw AuthValidationException(emailErr);
+    final passErr = validatePassword(password);
+    if (passErr != null) throw AuthValidationException(passErr);
+    if (password != confirmPassword) {
+      throw const AuthValidationException('Passwords do not match');
+    }
+
+    if (await db.isUsernameTaken(username)) {
+      throw const AuthValidationException('That username is already taken');
+    }
+    if (await db.isEmailTaken(email)) {
+      throw const AuthValidationException(
+        'An account with this email already exists',
+      );
+    }
+
+    final saltBytes = List<int>.generate(32, (_) => _random.nextInt(256));
+    final hashBytes = await _derivePasswordHash(password, saltBytes);
+    const palette = [
+      0xFF315C9F,
+      0xFF2E7D6B,
+      0xFF6A4C93,
+      0xFFB55D3D,
+      0xFF1E6F8E,
+    ];
+    final user = await db.createUser(
+      fullName: fullName,
+      username: username,
+      email: email,
+      passwordHash: base64Url.encode(hashBytes),
+      passwordSalt: base64Url.encode(saltBytes),
+      avatarColor: palette[_random.nextInt(palette.length)],
+    );
+
+    if (rememberSession) {
+      await _persistSession(user);
+    } else {
+      await clearPersistedSession();
+    }
+    return user;
+  }
+
+  Future<UserRow> login({
+    required String usernameOrEmail,
+    required String password,
+    bool rememberSession = true,
+  }) async {
+    await db.initialize();
+    final identifier = usernameOrEmail.trim();
+    if (identifier.isEmpty) {
+      throw const AuthValidationException('Enter your username or email');
+    }
+    if (password.isEmpty) {
+      throw const AuthValidationException('Enter your password');
+    }
+
+    final user = await db.findUserByUsernameOrEmail(identifier);
+    if (user == null) {
+      throw const AuthValidationException('Invalid username/email or password');
+    }
+
+    final salt = base64Url.decode(user.passwordSalt);
+    final expected = base64Url.decode(user.passwordHash);
+    final actual = await _derivePasswordHash(password, salt);
+    if (!_constantTimeEquals(actual, expected)) {
+      throw const AuthValidationException('Invalid username/email or password');
+    }
+
+    if (rememberSession) {
+      await _persistSession(user);
+    } else {
+      await clearPersistedSession();
+    }
+    return user;
+  }
+
+  Future<UserRow?> restoreRememberedSession() async {
+    await db.initialize();
+    final rawId = await _sessionStorage.read(_rememberedUserIdKey);
+    final rawToken = await _sessionStorage.read(_rememberedTokenKey);
+    if (rawId == null || rawToken == null || rawToken.isEmpty) return null;
+    final userId = int.tryParse(rawId);
+    if (userId == null) return null;
+    final user = await db.findUserById(userId);
+    if (user == null) {
+      await clearPersistedSession();
+      return null;
+    }
+    final expectedToken = await _computeSessionFingerprint(user);
+    if (!_constantTimeEquals(
+      utf8.encode(rawToken),
+      utf8.encode(expectedToken),
+    )) {
+      await clearPersistedSession();
+      return null;
+    }
+    return user;
+  }
+
+  Future<void> logout() async {
+    await clearPersistedSession();
+  }
+
+  Future<void> clearPersistedSession() async {
+    await _sessionStorage.delete(_rememberedUserIdKey);
+    await _sessionStorage.delete(_rememberedTokenKey);
+  }
+
+  Future<UserRow> updateProfile({
+    required int userId,
+    required String fullName,
+    required String username,
+    required String email,
+    int? avatarColor,
+  }) async {
+    final nameErr = validateFullName(fullName);
+    if (nameErr != null) throw AuthValidationException(nameErr);
+    final userErr = validateUsername(username);
+    if (userErr != null) throw AuthValidationException(userErr);
+    final emailErr = validateEmail(email);
+    if (emailErr != null) throw AuthValidationException(emailErr);
+
+    if (await db.isUsernameTaken(username, excludeUserId: userId)) {
+      throw const AuthValidationException('That username is already taken');
+    }
+    if (await db.isEmailTaken(email, excludeUserId: userId)) {
+      throw const AuthValidationException('That email is already in use');
+    }
+
+    final updated = await db.updateUserProfile(
+      userId: userId,
+      fullName: fullName,
+      username: username,
+      email: email,
+      avatarColor: avatarColor,
+    );
+    final remembered = await _sessionStorage.read(_rememberedUserIdKey);
+    if (remembered == '$userId') {
+      await _persistSession(updated);
+    }
+    return updated;
+  }
+
+  Future<void> changePassword({
+    required int userId,
+    required String currentPassword,
+    required String newPassword,
+    required String confirmPassword,
+  }) async {
+    final user = await db.findUserById(userId);
+    if (user == null) {
+      throw const AuthValidationException('Account no longer exists');
+    }
+    final salt = base64Url.decode(user.passwordSalt);
+    final expected = base64Url.decode(user.passwordHash);
+    final actual = await _derivePasswordHash(currentPassword, salt);
+    if (!_constantTimeEquals(actual, expected)) {
+      throw const AuthValidationException('Current password is incorrect');
+    }
+    final passErr = validatePassword(newPassword);
+    if (passErr != null) throw AuthValidationException(passErr);
+    if (newPassword != confirmPassword) {
+      throw const AuthValidationException('New passwords do not match');
+    }
+    final newSalt = List<int>.generate(32, (_) => _random.nextInt(256));
+    final newHash = await _derivePasswordHash(newPassword, newSalt);
+    await db.updateUserPassword(
+      userId: userId,
+      passwordHash: base64Url.encode(newHash),
+      passwordSalt: base64Url.encode(newSalt),
+    );
+    final updated = await db.findUserById(userId);
+    final remembered = await _sessionStorage.read(_rememberedUserIdKey);
+    if (updated != null && remembered == '$userId') {
+      await _persistSession(updated);
+    }
+  }
+
+  Future<void> _persistSession(UserRow user) async {
+    final token = await _computeSessionFingerprint(user);
+    await _sessionStorage.write(_rememberedUserIdKey, '${user.id}');
+    await _sessionStorage.write(_rememberedTokenKey, token);
+  }
+
+  Future<String> _computeSessionFingerprint(UserRow user) async {
+    final digest = await Sha256().hash(
+      utf8.encode('${user.id}:${user.passwordHash}:${user.passwordSalt}'),
+    );
+    return base64Url.encode(digest.bytes);
+  }
+
+  Future<List<int>> _derivePasswordHash(String password, List<int> salt) async {
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: _pbkdf2Iterations,
+      bits: 256,
+    );
+    final secretKey = await pbkdf2.deriveKey(
+      secretKey: SecretKey(utf8.encode(password)),
+      nonce: salt,
+    );
+    return secretKey.extractBytes();
+  }
+
+  bool _constantTimeEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+}
