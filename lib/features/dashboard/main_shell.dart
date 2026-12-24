@@ -565,12 +565,25 @@ class _HomeDashboardViewState extends ConsumerState<HomeDashboardView> {
 
   Future<void> _runDeviceScan() async {
     if (_scanning) return;
+    if (!ref.read(autoSyncEnabledProvider)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Phone Sync is turned off. Enable "Phone Photos & PDFs Sync" in Settings and select folders first.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     setState(() => _scanning = true);
     try {
       final bridge = ref.read(nativeBridgeProvider);
       await bridge.requestStoragePermissions();
       final added = await bridge.scanAndSyncDeviceDocuments(
         ref.read(databaseProvider),
+        allowedFolders: ref.read(autoSyncFoldersProvider),
       );
       ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
       ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
@@ -778,6 +791,13 @@ class _HomeDashboardViewState extends ConsumerState<HomeDashboardView> {
                         scrollDirection: Axis.horizontal,
                         child: Row(
                           children: [
+                            _ActionChipCard(
+                              icon: Icons.sync_rounded,
+                              label: 'Sync Gallery',
+                              onTap: () =>
+                                  showGalleryAlbumSyncDialog(context, ref),
+                            ),
+                            const SizedBox(width: 10),
                             _ActionChipCard(
                               icon: Icons.radar_rounded,
                               label: 'Scan Device',

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../api/api_client.dart';
 import '../database/app_database.dart';
 
 class AuthValidationException implements Exception {
@@ -52,10 +53,12 @@ class AuthService {
   AuthService({
     required this.db,
     SessionStorage? sessionStorage,
+    this.apiClient,
   }) : _sessionStorage = sessionStorage ?? const SecureSessionStorage();
 
   final AppDatabase db;
   final SessionStorage _sessionStorage;
+  final TrackProApiClient? apiClient;
   final Random _random = Random.secure();
 
   static const String _rememberedUserIdKey = 'trackpro_remembered_user_id';
@@ -143,6 +146,22 @@ class AuthService {
       throw const AuthValidationException('Passwords do not match');
     }
 
+    if (apiClient != null) {
+      await apiClient!.loadBaseUrl();
+      if (apiClient!.hasConfiguredServer) {
+        try {
+          await apiClient!.register(
+            fullName: cleanFullName,
+            email: cleanEmail,
+            username: cleanUsername,
+            password: cleanPassword,
+          );
+        } on ApiException catch (e) {
+          throw AuthValidationException(e.message);
+        }
+      }
+    }
+
     if (await db.isUsernameTaken(cleanUsername)) {
       throw const AuthValidationException('That username is already taken');
     }
@@ -192,6 +211,52 @@ class AuthService {
     }
     if (password.isEmpty) {
       throw const AuthValidationException('Enter your password');
+    }
+
+    if (apiClient != null) {
+      await apiClient!.loadBaseUrl();
+      if (apiClient!.hasConfiguredServer) {
+        try {
+          await apiClient!.login(
+            usernameOrEmail: identifier,
+            password: password,
+          );
+          final remoteUser = await apiClient!.me();
+          final remoteEmail = (remoteUser['email'] as String? ?? identifier)
+              .trim()
+              .toLowerCase();
+          final remoteUsername =
+              (remoteUser['username'] as String? ?? remoteEmail.split('@').first)
+                  .trim();
+          final remoteFullName =
+              (remoteUser['full_name'] as String? ?? remoteUsername).trim();
+
+          var localUser = await db.findUserByUsernameOrEmail(remoteEmail);
+          localUser ??= await db.findUserByUsernameOrEmail(remoteUsername);
+          if (localUser == null) {
+            final saltBytes = List<int>.generate(
+              32,
+              (_) => _random.nextInt(256),
+            );
+            final hashBytes = await _derivePasswordHash(password, saltBytes);
+            localUser = await db.createUser(
+              fullName: remoteFullName,
+              username: remoteUsername,
+              email: remoteEmail,
+              passwordHash: base64Url.encode(hashBytes),
+              passwordSalt: base64Url.encode(saltBytes),
+            );
+          }
+          if (rememberSession) {
+            await _persistSession(localUser);
+          } else {
+            await clearPersistedSession();
+          }
+          return localUser;
+        } on ApiException catch (e) {
+          throw AuthValidationException(e.message);
+        }
+      }
     }
 
     final candidates = await db.findUsersForLogin(identifier);
@@ -261,7 +326,141 @@ class AuthService {
   }
 
   Future<void> logout() async {
+    if (apiClient != null) {
+      await apiClient!.loadBaseUrl();
+      if (apiClient!.hasConfiguredServer) {
+        try {
+          await apiClient!.logout();
+        } catch (_) {
+          await apiClient!.clearToken();
+        }
+      }
+    }
     await clearPersistedSession();
+  }
+
+  Future<void> requestPasswordReset(String email) async {
+    final err = validateEmail(email);
+    if (err != null) throw AuthValidationException(err);
+    final client = apiClient;
+    if (client == null) {
+      throw const AuthValidationException(
+        'Backend API client is not configured.',
+      );
+    }
+    await client.loadBaseUrl();
+    if (!client.hasConfiguredServer) {
+      throw const AuthValidationException(
+        'No backend server URL configured. Set your FastAPI HTTPS URL in Server Settings to send password reset emails.',
+      );
+    }
+    try {
+      await client.forgotPassword(email: normalizeEmail(email));
+    } on ApiException catch (e) {
+      throw AuthValidationException(e.message);
+    }
+  }
+
+  Future<void> resetPasswordWithToken({
+    required String email,
+    required String token,
+    required String newPassword,
+    required String confirmPassword,
+  }) async {
+    final emailErr = validateEmail(email);
+    if (emailErr != null) throw AuthValidationException(emailErr);
+    if (token.trim().isEmpty) {
+      throw const AuthValidationException('Verification/reset code is required');
+    }
+    final passErr = validatePassword(newPassword);
+    if (passErr != null) throw AuthValidationException(passErr);
+    if (newPassword.trim() != confirmPassword.trim()) {
+      throw const AuthValidationException('Passwords do not match');
+    }
+    final client = apiClient;
+    if (client == null) {
+      throw const AuthValidationException(
+        'Backend API client is not configured.',
+      );
+    }
+    await client.loadBaseUrl();
+    if (!client.hasConfiguredServer) {
+      throw const AuthValidationException(
+        'No backend server URL configured. Set your FastAPI HTTPS URL in Server Settings.',
+      );
+    }
+    try {
+      await client.resetPassword(
+        email: normalizeEmail(email),
+        token: token.trim(),
+        newPassword: newPassword.trim(),
+      );
+    } on ApiException catch (e) {
+      throw AuthValidationException(e.message);
+    }
+  }
+
+  Future<void> verifyEmailWithToken({
+    required String email,
+    required String token,
+  }) async {
+    final emailErr = validateEmail(email);
+    if (emailErr != null) throw AuthValidationException(emailErr);
+    if (token.trim().isEmpty) {
+      throw const AuthValidationException('Verification code is required');
+    }
+    final client = apiClient;
+    if (client == null) {
+      throw const AuthValidationException(
+        'Backend API client is not configured.',
+      );
+    }
+    await client.loadBaseUrl();
+    if (!client.hasConfiguredServer) {
+      throw const AuthValidationException(
+        'No backend server URL configured. Set your FastAPI HTTPS URL in Server Settings.',
+      );
+    }
+    try {
+      await client.verifyEmail(
+        email: normalizeEmail(email),
+        token: token.trim(),
+      );
+    } on ApiException catch (e) {
+      throw AuthValidationException(e.message);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> listRegisteredDevices() async {
+    final client = apiClient;
+    if (client == null) return const [];
+    await client.loadBaseUrl();
+    if (!client.hasConfiguredServer) {
+      throw const AuthValidationException(
+        'Backend server URL is not configured. Connect your FastAPI server to view and manage multi-device sessions.',
+      );
+    }
+    try {
+      return await client.listDevices();
+    } on ApiException catch (e) {
+      throw AuthValidationException(e.message);
+    }
+  }
+
+  Future<void> revokeDeviceSession(String deviceId) async {
+    final client = apiClient;
+    if (client == null) return;
+    await client.loadBaseUrl();
+    if (!client.hasConfiguredServer) {
+      throw const AuthValidationException(
+        'Backend server URL is not configured.',
+      );
+    }
+    try {
+      await client.revokeDevice(deviceId);
+    } on ApiException catch (e) {
+      throw AuthValidationException(e.message);
+    }
   }
 
   Future<void> clearPersistedSession() async {

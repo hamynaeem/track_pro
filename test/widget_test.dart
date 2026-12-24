@@ -72,9 +72,13 @@ void main() {
         find.byKey(const ValueKey('auth_submit_button')),
       );
       await tester.tap(find.byKey(const ValueKey('auth_submit_button')));
-      for (var i = 0; i < 10; i++) {
-        await tester.pump(const Duration(milliseconds: 200));
-      }
+      await tester.runAsync(() async {
+        for (var i = 0; i < 80; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.text('Home').evaluate().isNotEmpty) break;
+        }
+      });
 
       expect(find.text('Home'), findsOneWidget);
       expect(find.text('Documents'), findsWidgets);

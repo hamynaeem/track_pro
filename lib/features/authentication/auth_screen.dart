@@ -32,6 +32,286 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   String? _errorMessage;
   List<UserRow> _existingUsers = const [];
 
+  Future<void> _showServerConfigDialog() async {
+    final api = ref.read(apiClientProvider);
+    await api.loadBaseUrl();
+    if (!mounted) return;
+    var urlVal = api.baseUrl;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: const Text('FastAPI Backend Server'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Enter your FastAPI HTTPS server URL to enable multi-device login, email verification, and password reset.',
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              initialValue: urlVal,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              textCapitalization: TextCapitalization.none,
+              decoration: const InputDecoration(
+                labelText: 'Server HTTPS URL',
+                hintText: 'https://api.yourdomain.com',
+              ),
+              onChanged: (v) => urlVal = v,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (saved == true) {
+      await api.setBaseUrl(urlVal);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              api.hasConfiguredServer
+                  ? 'Backend server set to ${api.baseUrl}'
+                  : 'Cleared backend URL (offline local mode)',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showForgotPasswordDialog() async {
+    var emailVal = _loginIdentifier.text.contains('@')
+        ? _loginIdentifier.text.trim()
+        : _email.text.trim();
+    var tokenVal = '';
+    var newPassVal = '';
+    var confirmPassVal = '';
+    var stepReset = false;
+    var busy = false;
+    String? err;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, setDialogState) => AlertDialog(
+          scrollable: true,
+          title: Text(stepReset ? 'Reset Password' : 'Forgot Password'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                stepReset
+                    ? 'Enter the reset code sent to your email and choose a new password.'
+                    : 'Enter your account email to receive a password reset code.',
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: emailVal,
+                keyboardType: TextInputType.emailAddress,
+                autocorrect: false,
+                textCapitalization: TextCapitalization.none,
+                decoration: const InputDecoration(labelText: 'Email Address'),
+                onChanged: (v) => emailVal = v,
+              ),
+              if (stepReset) ...[
+                const SizedBox(height: 10),
+                TextFormField(
+                  decoration: const InputDecoration(labelText: 'Reset Code / Token'),
+                  onChanged: (v) => tokenVal = v,
+                ),
+                const SizedBox(height: 10),
+                TextFormField(
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'New Password'),
+                  onChanged: (v) => newPassVal = v,
+                ),
+                const SizedBox(height: 10),
+                TextFormField(
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Confirm Password'),
+                  onChanged: (v) => confirmPassVal = v,
+                ),
+              ],
+              if (err != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  err!,
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            if (!stepReset)
+              TextButton(
+                onPressed: () => setDialogState(() {
+                  stepReset = true;
+                  err = null;
+                }),
+                child: const Text('I have a code'),
+              ),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        busy = true;
+                        err = null;
+                      });
+                      try {
+                        final auth = ref.read(authServiceProvider);
+                        if (!stepReset) {
+                          await auth.requestPasswordReset(emailVal);
+                          setDialogState(() {
+                            stepReset = true;
+                            busy = false;
+                          });
+                        } else {
+                          await auth.resetPasswordWithToken(
+                            email: emailVal,
+                            token: tokenVal,
+                            newPassword: newPassVal,
+                            confirmPassword: confirmPassVal,
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Password reset successful. Sign in with your new password.'),
+                              ),
+                            );
+                          }
+                        }
+                      } on AuthValidationException catch (e) {
+                        setDialogState(() {
+                          err = e.message;
+                          busy = false;
+                        });
+                      } catch (e) {
+                        setDialogState(() {
+                          err = '$e';
+                          busy = false;
+                        });
+                      }
+                    },
+              child: Text(
+                busy
+                    ? 'Please wait...'
+                    : (stepReset ? 'Reset Password' : 'Send Code'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showVerifyEmailDialog() async {
+    var emailVal = _email.text.trim().isNotEmpty
+        ? _email.text.trim()
+        : (_loginIdentifier.text.contains('@')
+              ? _loginIdentifier.text.trim()
+              : '');
+    var tokenVal = '';
+    var busy = false;
+    String? err;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, setDialogState) => AlertDialog(
+          scrollable: true,
+          title: const Text('Verify Email'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Enter the verification code sent to your email address.',
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: emailVal,
+                keyboardType: TextInputType.emailAddress,
+                autocorrect: false,
+                textCapitalization: TextCapitalization.none,
+                decoration: const InputDecoration(labelText: 'Email Address'),
+                onChanged: (v) => emailVal = v,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                decoration: const InputDecoration(labelText: 'Verification Code'),
+                onChanged: (v) => tokenVal = v,
+              ),
+              if (err != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  err!,
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        busy = true;
+                        err = null;
+                      });
+                      try {
+                        await ref.read(authServiceProvider).verifyEmailWithToken(
+                              email: emailVal,
+                              token: tokenVal,
+                            );
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Email verified successfully'),
+                            ),
+                          );
+                        }
+                      } on AuthValidationException catch (e) {
+                        setDialogState(() {
+                          err = e.message;
+                          busy = false;
+                        });
+                      } catch (e) {
+                        setDialogState(() {
+                          err = '$e';
+                          busy = false;
+                        });
+                      }
+                    },
+              child: Text(busy ? 'Verifying...' : 'Verify'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -435,6 +715,21 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           ),
                           title: const Text('Remember login session'),
                         ),
+                        if (!_isSignUp)
+                          Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            spacing: 8,
+                            children: [
+                              TextButton(
+                                onPressed: _showForgotPasswordDialog,
+                                child: const Text('Forgot Password?'),
+                              ),
+                              TextButton(
+                                onPressed: _showVerifyEmailDialog,
+                                child: const Text('Verify Email'),
+                              ),
+                            ],
+                          ),
                         if (_errorMessage != null) ...[
                           const SizedBox(height: 8),
                           Container(
@@ -489,6 +784,12 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 ? 'Please wait...'
                                 : (_isSignUp ? 'Create Account' : 'Sign In'),
                           ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextButton.icon(
+                          onPressed: _showServerConfigDialog,
+                          icon: const Icon(Icons.dns_outlined, size: 18),
+                          label: const Text('Backend Server URL (Multi-Device)'),
                         ),
                       ],
                     ),

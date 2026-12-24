@@ -226,6 +226,18 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                 }
+                "getGalleryAlbums" -> {
+                    backgroundExecutor.execute {
+                        try {
+                            val albums = queryGalleryAlbums()
+                            runOnUiThread { result.success(albums) }
+                        } catch (error: Exception) {
+                            runOnUiThread {
+                                result.error("albums_failed", error.message, null)
+                            }
+                        }
+                    }
+                }
                 "saveToDownloads" -> {
                     val sourcePath = call.argument<String>("sourcePath") ?: ""
                     val displayName = call.argument<String>("displayName") ?: "document"
@@ -1305,6 +1317,63 @@ class MainActivity : FlutterFragmentActivity() {
             indexFile.writeText(seenIndex.toString())
         }
         return results
+    }
+
+    private fun queryGalleryAlbums(): List<Map<String, Any>> {
+        val counts = LinkedHashMap<String, Int>()
+        val cols = mutableListOf(
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cols += MediaStore.MediaColumns.RELATIVE_PATH
+        } else {
+            @Suppress("DEPRECATION")
+            cols += MediaStore.MediaColumns.DATA
+        }
+        runCatching {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                cols.toTypedArray(),
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                } else {
+                    @Suppress("DEPRECATION")
+                    cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                }
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    val bucket = if (bucketCol >= 0) cursor.getString(bucketCol) else null
+                    val rawRel = if (relCol >= 0) cursor.getString(relCol) else null
+                    val relHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        rawRel
+                    } else {
+                        rawRel?.let { File(it).parentFile?.absolutePath }
+                    }
+                    val normRel = (relHint ?: "").replace('\\', '/').lowercase(Locale.ROOT)
+                    if (normRel.contains("download/trackpro") || normRel.contains("downloads/trackpro")) {
+                        continue
+                    }
+                    val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    val album = resolvePhoneFolderName(
+                        relativePath = relHint,
+                        bucketName = bucket,
+                        displayName = name,
+                        ext = ext.ifBlank { "jpg" },
+                    )
+                    counts[album] = (counts[album] ?: 0) + 1
+                }
+            }
+        }
+        return counts.entries
+            .sortedByDescending { it.value }
+            .map { mapOf("albumName" to it.key, "count" to it.value) }
     }
 
     private fun saveVaultFileToDownloads(

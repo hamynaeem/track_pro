@@ -30,6 +30,7 @@ final authServiceProvider = Provider<AuthService>(
   (ref) => AuthService(
     db: ref.watch(databaseProvider),
     sessionStorage: ref.watch(sessionStorageProvider),
+    apiClient: ref.watch(apiClientProvider),
   ),
 );
 final nativeBridgeProvider = Provider<NativeBridgeService>(
@@ -92,6 +93,16 @@ final themeModeProvider = StateProvider<ThemeModeSetting>(
 final autoLockMinutesProvider = StateProvider<int>((ref) => 0);
 final biometricUnlockProvider = StateProvider<bool>((ref) => false);
 final autoBackupEnabledProvider = StateProvider<bool>((ref) => false);
+final autoSyncEnabledProvider = StateProvider<bool>((ref) => false);
+final autoSyncFoldersProvider = StateProvider<Set<String>>(
+  (ref) => const {
+    'Camera Photos',
+    'Screenshots',
+    'WhatsApp',
+    'Downloads',
+    'PDFs',
+  },
+);
 final vaultRevisionProvider = StateProvider<int>((ref) => 0);
 final storageRefreshRevisionProvider = StateProvider<int>((ref) => 0);
 final externalActivityCountProvider = StateProvider<int>((ref) => 0);
@@ -121,6 +132,14 @@ Future<void> activateUserWorkspace(
     db.setActiveUser(null);
     ref.read(appLockedProvider.notifier).state = false;
     ref.read(autoBackupEnabledProvider.notifier).state = false;
+    ref.read(autoSyncEnabledProvider.notifier).state = false;
+    ref.read(autoSyncFoldersProvider.notifier).state = const {
+      'Camera Photos',
+      'Screenshots',
+      'WhatsApp',
+      'Downloads',
+      'PDFs',
+    };
     ref.read(cloudUploadEnabledProvider.notifier).state = false;
     ref.read(biometricUnlockProvider.notifier).state = false;
     ref.read(appLockConfigProvider.notifier).state = AppLockConfiguration.empty;
@@ -160,6 +179,25 @@ Future<void> activateUserWorkspace(
         settings['biometricUnlock'] == 'true';
     ref.read(autoBackupEnabledProvider.notifier).state =
         settings['autoBackupEnabled'] == 'true';
+    ref.read(autoSyncEnabledProvider.notifier).state =
+        settings['autoSyncEnabled'] == 'true';
+    final rawSyncFolders = settings['autoSyncFolders'];
+    if (rawSyncFolders != null && rawSyncFolders.isNotEmpty) {
+      try {
+        final decoded = (jsonDecode(rawSyncFolders) as List)
+            .whereType<String>()
+            .toSet();
+        ref.read(autoSyncFoldersProvider.notifier).state = decoded;
+      } catch (_) {}
+    } else {
+      ref.read(autoSyncFoldersProvider.notifier).state = const {
+        'Camera Photos',
+        'Screenshots',
+        'WhatsApp',
+        'Downloads',
+        'PDFs',
+      };
+    }
     ref.read(cloudUploadEnabledProvider.notifier).state =
         settings['cloudUploadEnabled'] == 'true';
 

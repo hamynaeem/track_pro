@@ -189,6 +189,16 @@ class AppLockConfiguration {
   );
 }
 
+class GalleryAlbumInfo {
+  const GalleryAlbumInfo({
+    required this.albumName,
+    required this.count,
+  });
+
+  final String albumName;
+  final int count;
+}
+
 class NativeBridgeService {
   static const MethodChannel _storageChannel = MethodChannel(
     'com.privatevault/device_storage',
@@ -226,16 +236,43 @@ class NativeBridgeService {
     } catch (_) {}
   }
 
+  Future<List<GalleryAlbumInfo>> getGalleryAlbums() async {
+    try {
+      final raw = await _storageChannel.invokeMethod<List<Object?>>(
+        'getGalleryAlbums',
+      );
+      if (raw == null) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) {
+            final name = (m['albumName'] as String?)?.trim() ?? '';
+            final count = (m['count'] as int?) ?? 0;
+            return GalleryAlbumInfo(albumName: name, count: count);
+          })
+          .where((a) => a.albumName.isNotEmpty && a.count > 0)
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// Automatically scans device storage for supported documents & images,
   /// copies newly discovered files safely into app-private `vault_files`,
   /// and indexes them into SQLite without duplicating existing records.
-  Future<int> scanAndSyncDeviceDocuments(AppDatabase db) async {
+  Future<int> scanAndSyncDeviceDocuments(
+    AppDatabase db, {
+    Set<String>? allowedFolders,
+  }) async {
     try {
       final raw = await _storageChannel.invokeMethod<List<Object?>>(
         'scanDeviceDocuments',
         {'userScope': db.userStorageScope},
       );
       if (raw == null || raw.isEmpty) return 0;
+      final normalizedAllowed = allowedFolders
+          ?.map((f) => f.trim().toLowerCase())
+          .where((f) => f.isNotEmpty)
+          .toSet();
       var added = 0;
       final docsDir = await getApplicationDocumentsDirectory();
       final folderCache = <String, int>{};
@@ -287,6 +324,14 @@ class NativeBridgeService {
         }
         final file = File(p.joinAll([docsDir.path, ...segments]));
         if (!await file.exists()) continue;
+
+        if (normalizedAllowed != null) {
+          final folderKey = (sourceFolder ?? '').trim().toLowerCase();
+          if (normalizedAllowed.isEmpty ||
+              !normalizedAllowed.contains(folderKey)) {
+            continue;
+          }
+        }
 
         final targetFolderId = await resolveFolderId(sourceFolder);
 

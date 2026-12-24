@@ -188,6 +188,90 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     }
   }
 
+  Future<void> _showRegisteredDevicesDialog() async {
+    final auth = ref.read(authServiceProvider);
+    List<Map<String, dynamic>> devices = const [];
+    String? errorMsg;
+    try {
+      devices = await auth.listRegisteredDevices();
+    } on AuthValidationException catch (e) {
+      errorMsg = e.message;
+    } catch (e) {
+      errorMsg = '$e';
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, setDialogState) => AlertDialog(
+          scrollable: true,
+          title: const Text('Registered Devices'),
+          content: SizedBox(
+            width: 360,
+            child: errorMsg != null
+                ? Text(errorMsg)
+                : devices.isEmpty
+                ? const Text('No active device sessions found on server.')
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: devices.map((d) {
+                      final id = (d['device_id'] ?? d['id'] ?? '').toString();
+                      final name =
+                          (d['device_name'] ?? d['platform'] ?? 'Android Device')
+                              .toString();
+                      final lastSeen = (d['last_seen'] ?? '').toString();
+                      return ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.phone_android_rounded),
+                        title: Text(name),
+                        subtitle: Text(
+                          lastSeen.isNotEmpty ? 'Last active: $lastSeen' : id,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          tooltip: 'Revoke device',
+                          icon: Icon(
+                            Icons.logout_rounded,
+                            color: Theme.of(ctx).colorScheme.error,
+                          ),
+                          onPressed: () async {
+                            try {
+                              await auth.revokeDeviceSession(id);
+                              setDialogState(() {
+                                devices = devices
+                                    .where(
+                                      (item) =>
+                                          (item['device_id'] ?? item['id'])
+                                              .toString() !=
+                                          id,
+                                    )
+                                    .toList();
+                              });
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(content: Text('Revoke failed: $e')),
+                                );
+                              }
+                            }
+                          },
+                        ),
+                      );
+                    }).toList(),
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final user = ref.watch(currentUserProvider);
@@ -329,6 +413,16 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               padding: EdgeInsets.zero,
               child: Column(
                 children: [
+                  ListTile(
+                    leading: const Icon(Icons.devices_rounded),
+                    title: const Text('Registered Devices & Sessions'),
+                    subtitle: const Text(
+                      'View active phones & revoke remote device sessions',
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: _showRegisteredDevicesDialog,
+                  ),
+                  const Divider(height: 1),
                   ListTile(
                     leading: const Icon(Icons.password_rounded),
                     title: const Text('Change Password'),

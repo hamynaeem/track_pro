@@ -58,6 +58,20 @@ class _UnlockedVaultSecurity extends VaultSecurity {
 
   @override
   Future<void> restoreMasterKey(List<int>? key) async {}
+
+  @override
+  Future<String> encryptText(String plainText) async => 'enc:$plainText';
+
+  @override
+  Future<String> decryptText(String cipherText) async =>
+      cipherText.startsWith('enc:') ? cipherText.substring(4) : cipherText;
+
+  @override
+  Future<String> encryptSensitive(String plainText) async => 'sens:$plainText';
+
+  @override
+  Future<String> decryptSensitive(String value) async =>
+      value.startsWith('sens:') ? value.substring(5) : value;
 }
 
 void main() {

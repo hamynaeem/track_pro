@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/providers.dart';
+import '../../core/services/native_bridge_service.dart';
 import '../../core/services/native_file_import_service.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/document_thumbnail.dart';
@@ -296,6 +298,123 @@ Future<void> showRenameFolderDialog(
   ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
 }
 
+Future<void> showGalleryAlbumSyncDialog(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  final bridge = ref.read(nativeBridgeProvider);
+  await bridge.requestStoragePermissions();
+  final albums = await bridge.getGalleryAlbums();
+  if (!context.mounted) return;
+
+  final fallbackNames = const [
+    'Camera Photos',
+    'Screenshots',
+    'WhatsApp',
+    'Downloads',
+    'PDFs',
+  ];
+  final displayAlbums = albums.isNotEmpty
+      ? albums
+      : fallbackNames.map((n) => GalleryAlbumInfo(albumName: n, count: 0)).toList();
+
+  final selected = Set<String>.from(ref.read(autoSyncFoldersProvider));
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (_, setDialogState) => AlertDialog(
+        scrollable: true,
+        title: const Text('Sync Personal Gallery Albums'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                albums.isNotEmpty
+                    ? 'Select the albums from your phone gallery to sync:'
+                    : 'No gallery albums detected yet. Select albums to sync:',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  TextButton(
+                    onPressed: () => setDialogState(() {
+                      selected.addAll(displayAlbums.map((a) => a.albumName));
+                    }),
+                    child: const Text('Select All'),
+                  ),
+                  TextButton(
+                    onPressed: () => setDialogState(selected.clear),
+                    child: const Text('Clear'),
+                  ),
+                ],
+              ),
+              ...displayAlbums.map((album) {
+                return CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(album.albumName),
+                  subtitle: album.count > 0
+                      ? Text('${album.count} photo(s)')
+                      : null,
+                  value: selected.contains(album.albumName),
+                  onChanged: (val) => setDialogState(() {
+                    if (val == true) {
+                      selected.add(album.albumName);
+                    } else {
+                      selected.remove(album.albumName);
+                    }
+                  }),
+                );
+              }),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            onPressed: selected.isEmpty ? null : () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.sync_rounded, size: 18),
+            label: const Text('Sync Selected'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  if (confirmed != true || selected.isEmpty) return;
+
+  final db = ref.read(databaseProvider);
+  ref.read(autoSyncEnabledProvider.notifier).state = true;
+  ref.read(autoSyncFoldersProvider.notifier).state = selected;
+  await db.saveAppSetting('autoSyncEnabled', 'true');
+  await db.saveAppSetting('autoSyncFolders', jsonEncode(selected.toList()));
+
+  final added = await bridge.scanAndSyncDeviceDocuments(
+    db,
+    allowedFolders: selected,
+  );
+  ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
+  ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added > 0
+              ? 'Synced $added file(s) from ${selected.length} selected album(s)'
+              : 'Selected albums are already up to date',
+        ),
+      ),
+    );
+  }
+}
+
 class DocumentsBrowserView extends ConsumerStatefulWidget {
   const DocumentsBrowserView({
     super.key,
@@ -447,12 +566,25 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
 
   Future<void> _scanDeviceStorage() async {
     if (_scanningDevice) return;
+    if (!ref.read(autoSyncEnabledProvider)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Phone Sync is turned off. Enable "Phone Photos & PDFs Sync" in Settings and select folders first.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     setState(() => _scanningDevice = true);
     try {
       final bridge = ref.read(nativeBridgeProvider);
       await bridge.requestStoragePermissions();
       final added = await bridge.scanAndSyncDeviceDocuments(
         ref.read(databaseProvider),
+        allowedFolders: ref.read(autoSyncFoldersProvider),
       );
       ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
       ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
@@ -813,6 +945,12 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
             )
           else
             const Spacer(),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: 'Sync phone gallery albums',
+            onPressed: () => showGalleryAlbumSyncDialog(context, ref),
+            icon: const Icon(Icons.sync_rounded),
+          ),
           IconButton(
             visualDensity: VisualDensity.compact,
             tooltip: 'Select items',

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -107,12 +109,71 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _selectSyncFoldersDialog() async {
+    const availableFolders = <String>[
+      'Camera Photos',
+      'Screenshots',
+      'WhatsApp',
+      'Downloads',
+      'PDFs',
+      'Telegram',
+      'Instagram',
+      'Documents',
+    ];
+    final selected = Set<String>.from(ref.read(autoSyncFoldersProvider));
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, setDialogState) => AlertDialog(
+          scrollable: true,
+          title: const Text('Select Phone Folders to Sync'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: availableFolders.map((folder) {
+              return CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: Text(folder),
+                value: selected.contains(folder),
+                onChanged: (val) => setDialogState(() {
+                  if (val == true) {
+                    selected.add(folder);
+                  } else {
+                    selected.remove(folder);
+                  }
+                }),
+              );
+            }).toList(),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true) {
+      ref.read(autoSyncFoldersProvider.notifier).state = selected;
+      await ref
+          .read(databaseProvider)
+          .saveAppSetting('autoSyncFolders', jsonEncode(selected.toList()));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final user = ref.watch(currentUserProvider);
     final theme = ref.watch(themeModeProvider);
     final timeout = ref.watch(autoLockMinutesProvider);
     final autoBackup = ref.watch(autoBackupEnabledProvider);
+    final autoSync = ref.watch(autoSyncEnabledProvider);
+    final syncFolders = ref.watch(autoSyncFoldersProvider);
     final appLockCfg = ref.watch(appLockConfigProvider);
     final storageAsync = ref.watch(_storageBreakdownFutureProvider);
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -140,6 +201,38 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             const SizedBox(height: 14),
             if (user != null) _buildAccountCard(context, user),
             _buildStorageCard(context, storageAsync),
+            _SettingsGroup(
+              title: 'Phone Photos & PDFs Sync',
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.sync_rounded),
+                  title: const Text('Enable Phone Storage Sync'),
+                  subtitle: const Text(
+                    'Off by default. Turn on to sync photos & PDFs from selected phone folders.',
+                  ),
+                  value: autoSync,
+                  onChanged: (enabled) async {
+                    ref.read(autoSyncEnabledProvider.notifier).state = enabled;
+                    await ref
+                        .read(databaseProvider)
+                        .saveAppSetting('autoSyncEnabled', '$enabled');
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.folder_copy_outlined),
+                  title: const Text('Selected Phone Folders'),
+                  subtitle: Text(
+                    syncFolders.isEmpty
+                        ? 'No folders selected'
+                        : syncFolders.join(', '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _selectSyncFoldersDialog,
+                ),
+              ],
+            ),
             _SettingsGroup(
               title: 'Backup Settings',
               children: [
