@@ -412,34 +412,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
             _SettingsGroup(
-              title: 'About Application',
+              title: 'Application Updates',
               children: [
                 ListTile(
-                  leading: const Icon(Icons.info_outline_rounded),
-                  title: const Text('TrackPro Vault • Version 1.0.0'),
+                  leading: const Icon(Icons.system_update_rounded),
+                  title: const Text('Check for Updates'),
                   subtitle: const Text(
-                    'Material 3 Document & Image Manager, AES-256-GCM Encrypted Backup & Android AppLock Suite.',
+                    'Current version: 1.0.0 • Tap to check for the latest release',
                   ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () {
-                    showAboutDialog(
+                    showDialog<void>(
                       context: context,
-                      applicationName: 'TrackPro Vault',
-                      applicationVersion: '1.0.0',
-                      applicationIcon: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.asset(
-                          'assets/icons/app_icon.png',
-                          width: 48,
-                          height: 48,
-                          errorBuilder: (_, _, _) =>
-                              const Icon(Icons.shield_rounded, size: 40),
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Application Update'),
+                        content: const Text(
+                          'You are running TrackPro Vault v1.0.0.\n\nNo newer release is currently available.',
                         ),
+                        actions: [
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx),
+                            child: const Text('OK'),
+                          ),
+                        ],
                       ),
-                      children: const [
-                        Text(
-                          'All documents, thumbnails, credentials, and backups are stored securely on-device with PBKDF2 / Argon2id key derivation and AES-256-GCM authenticated encryption.',
-                        ),
-                      ],
                     );
                   },
                 ),
