@@ -277,8 +277,9 @@ class UploadManagerService {
 
       // Phase 1: Chunked local storage write (unless already saved locally on a cloud retry)
       if (savedDocId == null) {
+        final scope = db.userStorageScope;
         final targetDir = Directory(
-          p.join(docsDir.path, 'vault_files', category),
+          p.join(docsDir.path, 'vault_files', scope, category),
         );
         if (!await targetDir.exists()) {
           await targetDir.create(recursive: true);
@@ -344,7 +345,12 @@ class UploadManagerService {
         savedDocId = await db.importDocument(
           name: originalName,
           originalName: originalName,
-          relativePath: p.posix.join('vault_files', category, storedName),
+          relativePath: p.posix.join(
+            'vault_files',
+            db.userStorageScope,
+            category,
+            storedName,
+          ),
           mimeType: mimeType,
           sizeBytes: sizeBytes,
           category: category,

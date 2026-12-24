@@ -83,31 +83,40 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
 
   Future<void> _savePdf() async {
     if (_pages.isEmpty || _saving) return;
-    final nameController = TextEditingController(text: 'Scanned Document');
+    var typedName = 'Scanned Document';
     final name = await showDialog<String>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
         title: const Text('Save scan'),
-        content: TextField(controller: nameController),
+        content: TextFormField(
+          initialValue: typedName,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Document name'),
+          onChanged: (v) => typedName = v,
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, nameController.text.trim()),
+            onPressed: () => Navigator.pop(dialogContext, typedName.trim()),
             child: const Text('Save PDF'),
           ),
         ],
       ),
     );
-    nameController.dispose();
     if (!mounted || name == null || name.trim().isEmpty) return;
     setState(() => _saving = true);
     var persisted = false;
     try {
+      final db = ref.read(databaseProvider);
+      final scope = db.userStorageScope;
       final dir = await getApplicationDocumentsDirectory();
-      final vaultDir = Directory(p.join(dir.path, 'vault_files', 'Scanned'));
+      final vaultDir = Directory(
+        p.join(dir.path, 'vault_files', scope, 'Scanned'),
+      );
       await vaultDir.create(recursive: true);
       final safeName = p
           .basename(name.trim())
@@ -137,6 +146,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
               originalName: '$safeName.pdf',
               relativePath: p.posix.join(
                 'vault_files',
+                scope,
                 'Scanned',
                 p.basename(output.path),
               ),
@@ -193,14 +203,17 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
 
   Future<void> _saveImages() async {
     if (_pages.isEmpty || _saving) return;
-    final controller = TextEditingController(text: 'Scanned Document');
+    var typedName = 'Scanned Document';
     final baseName = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
+        scrollable: true,
         title: const Text('Save scan pages'),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: typedName,
+          autofocus: true,
           decoration: const InputDecoration(labelText: 'Document name'),
+          onChanged: (v) => typedName = v,
         ),
         actions: [
           TextButton(
@@ -208,27 +221,28 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () =>
-                Navigator.pop(dialogContext, controller.text.trim()),
+            onPressed: () => Navigator.pop(dialogContext, typedName.trim()),
             child: const Text('Save images'),
           ),
         ],
       ),
     );
-    controller.dispose();
     if (!mounted || baseName == null || baseName.trim().isEmpty) return;
     setState(() => _saving = true);
     final savedFiles = <File>[];
     var persisted = false;
     try {
+      final db = ref.read(databaseProvider);
+      final scope = db.userStorageScope;
       final dir = await getApplicationDocumentsDirectory();
-      final vaultDir = Directory(p.join(dir.path, 'vault_files', 'Scanned'));
+      final vaultDir = Directory(
+        p.join(dir.path, 'vault_files', scope, 'Scanned'),
+      );
       await vaultDir.create(recursive: true);
       final safeName = p
           .basename(baseName.trim())
           .replaceAll(RegExp(r'[\x00-\x1f]'), '_');
       final timestamp = DateTime.now().microsecondsSinceEpoch;
-      final db = ref.read(databaseProvider);
       for (var index = 0; index < _pages.length; index++) {
         final name = '${timestamp}_${safeName}_${index + 1}.jpg';
         final output = File(p.join(vaultDir.path, name));
@@ -243,6 +257,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
             originalName: p.basename(file.path),
             relativePath: p.posix.join(
               'vault_files',
+              scope,
               'Scanned',
               p.basename(file.path),
             ),

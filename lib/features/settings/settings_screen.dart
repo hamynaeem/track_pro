@@ -10,9 +10,12 @@ import '../../core/widgets/liquid_glass.dart';
 import '../applock/applock_screen.dart';
 import '../authentication/profile_screen.dart';
 import '../backup/backup_screen.dart';
+import '../passwords/passwords_vault_screen.dart';
+import '../upload/upload_center_screen.dart';
 
 final _storageBreakdownFutureProvider =
     FutureProvider.autoDispose<DeviceStorageBreakdown>((ref) async {
+      ref.watch(currentUserProvider);
       ref.watch(vaultRevisionProvider);
       ref.watch(storageRefreshRevisionProvider);
       final db = ref.watch(databaseProvider);
@@ -168,6 +171,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                   ),
                 ),
+                ListTile(
+                  leading: const Icon(Icons.cloud_upload_outlined),
+                  title: const Text('Upload Manager & History'),
+                  subtitle: const Text(
+                    'Local & cloud uploads, retry failed uploads, and server sync',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const UploadCenterScreen(),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.key_rounded),
+                  title: const Text('Password Vault & Google CSV'),
+                  subtitle: const Text(
+                    'Save phone app logins, import & export Google Passwords CSV',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const PasswordsVaultScreen(),
+                    ),
+                  ),
+                ),
               ],
             ),
             _SettingsGroup(
@@ -189,22 +218,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.timer_outlined),
                   title: const Text('Auto-lock Timeout'),
+                  subtitle: Text(
+                    timeout == 0
+                        ? 'Locks immediately when leaving app or turning screen off'
+                        : 'Locks after $timeout minute${timeout == 1 ? "" : "s"} in background',
+                  ),
                   trailing: DropdownButton<int>(
-                    value: timeout,
-                    items: const [1, 5, 15, 30]
+                    value: const [0, 1, 5, 15, 30].contains(timeout)
+                        ? timeout
+                        : 0,
+                    items: const [0, 1, 5, 15, 30]
                         .map(
                           (v) => DropdownMenuItem(
                             value: v,
-                            child: Text(v == 1 ? '1 min' : '$v mins'),
+                            child: Text(
+                              v == 0
+                                  ? 'Immediately'
+                                  : (v == 1 ? '1 min' : '$v mins'),
+                            ),
                           ),
                         )
                         .toList(),
-                    onChanged: (val) {
-                      final m = val ?? 1;
+                    onChanged: (val) async {
+                      final m = val ?? 0;
                       ref.read(autoLockMinutesProvider.notifier).state = m;
-                      ref
+                      await ref
                           .read(databaseProvider)
                           .saveAppSetting('autoLockMinutes', '$m');
+                      if (m == 0 && !appLockCfg.relockImmediately) {
+                        await persistAppLockConfig(
+                          ref,
+                          appLockCfg.copyWith(relockImmediately: true),
+                        );
+                      }
                     },
                   ),
                 ),

@@ -1,12 +1,14 @@
+import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
-import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/database/app_database.dart';
+import '../../core/notifications/notification_service.dart';
 import '../../core/providers.dart';
+import '../../core/share/share_receiver_service.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/document_thumbnail.dart';
 import '../../core/widgets/liquid_glass.dart';
@@ -14,8 +16,11 @@ import '../applock/applock_screen.dart';
 import '../authentication/profile_screen.dart';
 import '../backup/backup_screen.dart';
 import '../documents/documents_browser_view.dart';
+import '../passwords/passwords_vault_screen.dart';
 import '../scanner/scanner_screen.dart';
 import '../settings/settings_screen.dart';
+import '../share/shared_receive_screen.dart';
+import '../upload/upload_center_screen.dart';
 import '../viewer/document_viewer_screen.dart';
 
 class MainShell extends ConsumerStatefulWidget {
@@ -29,7 +34,10 @@ class _MainShellState extends ConsumerState<MainShell>
     with SingleTickerProviderStateMixin {
   int _selectedIndex = 0;
   bool _initializing = true;
+  bool _shareSheetOpen = false;
   String? _initializationError;
+  StreamSubscription<SharedIncomingBatch>? _shareSub;
+  StreamSubscription<NotificationTapEvent>? _notifTapSub;
   late final AnimationController _tabFadeController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 140),
@@ -62,16 +70,36 @@ class _MainShellState extends ConsumerState<MainShell>
   @override
   void initState() {
     super.initState();
-    _initializeVaultAndAutoScan();
+    _shareSub = ref
+        .read(shareReceiverServiceProvider)
+        .onSharedBatchReceived
+        .listen((batch) {
+          if (!mounted || _shareSheetOpen) return;
+          if (batch.files.isNotEmpty || batch.errors.isNotEmpty) {
+            unawaited(
+              _openSharedReceiveScreen(batch.files, errors: batch.errors),
+            );
+          }
+        });
+    _notifTapSub = ref
+        .read(notificationServiceProvider)
+        .onNotificationTap
+        .listen((event) {
+          if (!mounted) return;
+          unawaited(_handleNotificationNavigation(event));
+        });
+    _initializeVault();
   }
 
   @override
   void dispose() {
+    _shareSub?.cancel();
+    _notifTapSub?.cancel();
     _tabFadeController.dispose();
     super.dispose();
   }
 
-  Future<void> _initializeVaultAndAutoScan() async {
+  Future<void> _initializeVault() async {
     try {
       final db = ref.read(databaseProvider);
       await db.initialize();
@@ -86,29 +114,96 @@ class _MainShellState extends ConsumerState<MainShell>
     } catch (error) {
       if (mounted) setState(() => _initializationError = '$error');
     } finally {
-      if (mounted) setState(() => _initializing = false);
+      if (mounted) {
+        setState(() => _initializing = false);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_runPostInitHooks());
+        });
+      }
     }
-
-    // Trigger non-blocking background auto-scan of accessible device files
-    _backgroundAutoScan();
   }
 
-  Future<void> _backgroundAutoScan() async {
+  Future<void> _runPostInitHooks() async {
+    final notifications = ref.read(notificationServiceProvider);
+    unawaited(notifications.requestPermissionIfNeeded());
+
+    final pendingShared = await ref
+        .read(shareReceiverServiceProvider)
+        .getPendingSharedFiles();
+    if (mounted && pendingShared.isNotEmpty && !_shareSheetOpen) {
+      unawaited(_openSharedReceiveScreen(pendingShared));
+    }
+
+    final initialNav = await notifications.consumeInitialNavigationTarget();
+    if (mounted && initialNav != null) {
+      unawaited(_handleNotificationNavigation(initialNav));
+    }
+  }
+
+  Future<void> _openSharedReceiveScreen(
+    List<SharedIncomingFile> files, {
+    List<String> errors = const [],
+  }) async {
+    if (_shareSheetOpen || !mounted) return;
+    _shareSheetOpen = true;
     try {
-      final bridge = ref.read(nativeBridgeProvider);
-      final perms = await bridge.getStoragePermissionsStatus();
-      if (perms.canAutoScanMedia || perms.allFilesGranted) {
-        final added = await bridge.scanAndSyncDeviceDocuments(
-          ref.read(databaseProvider),
-        );
-        if (added > 0 && mounted) {
-          ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
-          ref
-              .read(storageRefreshRevisionProvider.notifier)
-              .update((v) => v + 1);
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SharedReceiveScreen(
+            initialFiles: files,
+            initialErrors: errors,
+          ),
+        ),
+      );
+    } finally {
+      _shareSheetOpen = false;
+    }
+  }
+
+  Future<void> _handleNotificationNavigation(NotificationTapEvent event) async {
+    if (!mounted) return;
+    final target = event.target;
+    if (target == 'documents') {
+      _switchTab(1);
+      return;
+    }
+    if (target == 'images') {
+      _switchTab(2);
+      return;
+    }
+    if (target == 'applock') {
+      _switchTab(3);
+      return;
+    }
+    if (target == 'settings') {
+      _switchTab(4);
+      return;
+    }
+    if (target == 'uploads') {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const UploadCenterScreen()),
+      );
+      return;
+    }
+    if (target == 'backups') {
+      await Navigator.of(
+        context,
+      ).push(MaterialPageRoute<void>(builder: (_) => const BackupScreen()));
+      return;
+    }
+    if (target.startsWith('document:') || event.docId != null) {
+      final docId =
+          event.docId ??
+          int.tryParse(target.replaceFirst('document:', '').trim());
+      if (docId != null) {
+        final doc = await ref.read(databaseProvider).findDocumentById(docId);
+        if (doc != null && mounted) {
+          await openDocumentInViewer(context, ref, doc);
+          return;
         }
       }
-    } catch (_) {}
+      _switchTab(1);
+    }
   }
 
   @override
@@ -136,7 +231,7 @@ class _MainShellState extends ConsumerState<MainShell>
                         _initializing = true;
                         _initializationError = null;
                       });
-                      _initializeVaultAndAutoScan();
+                      _initializeVault();
                     },
                     child: const Text('Retry'),
                   ),
@@ -696,6 +791,16 @@ class _HomeDashboardViewState extends ConsumerState<HomeDashboardView> {
                             ),
                             const SizedBox(width: 10),
                             _ActionChipCard(
+                              icon: Icons.cloud_upload_outlined,
+                              label: 'Uploads',
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) => const UploadCenterScreen(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            _ActionChipCard(
                               icon: Icons.document_scanner_rounded,
                               label: 'Camera Scan',
                               onTap: () => Navigator.of(context).push(
@@ -1098,43 +1203,106 @@ class FoldersManagerScreen extends ConsumerWidget {
           if (folders.isEmpty) {
             return const Center(child: Text('No folders created yet.'));
           }
-          return ListView.separated(
-            padding: const EdgeInsets.all(12),
-            itemCount: folders.length,
-            separatorBuilder: (_, _) => const Divider(height: 1),
-            itemBuilder: (_, index) {
-              final folder = folders[index];
-              return FutureBuilder<int>(
-                future: db
-                    .customSelect(
-                      'SELECT COUNT(*) AS c FROM documents WHERE folder_id = ?',
-                      variables: [Variable.withInt(folder.id)],
-                    )
-                    .getSingle()
-                    .then((r) => r.read<int>('c')),
-                builder: (_, countSnap) => ListTile(
-                  leading: const Icon(Icons.folder_rounded),
-                  title: Text(folder.name),
-                  subtitle: Text('${countSnap.data ?? 0} item(s)'),
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => DocumentsBrowserView(
-                        imagesOnly: false,
-                        showBackAppBar: true,
-                        initialFolderId: folder.id,
+          return StreamBuilder<List<DocumentRow>>(
+            stream: db.watchDocuments(),
+            builder: (_, docsSnap) {
+              final docs = docsSnap.data ?? const <DocumentRow>[];
+              final countsByFolder = <int, int>{};
+              for (final doc in docs) {
+                final fId = doc.folderId;
+                if (fId != null) {
+                  countsByFolder[fId] = (countsByFolder[fId] ?? 0) + 1;
+                }
+              }
+              final folderMap = {for (final f in folders) f.id: f};
+              final subCounts = <int, int>{};
+              for (final f in folders) {
+                if (f.parentId != null) {
+                  subCounts[f.parentId!] = (subCounts[f.parentId!] ?? 0) + 1;
+                }
+              }
+              return ListView.separated(
+                padding: const EdgeInsets.all(12),
+                itemCount: folders.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 8),
+                itemBuilder: (_, index) {
+                  final folder = folders[index];
+                  final count = countsByFolder[folder.id] ?? 0;
+                  final subCount = subCounts[folder.id] ?? 0;
+                  final parent = folder.parentId == null
+                      ? null
+                      : folderMap[folder.parentId!];
+                  final subtitleParts = <String>[
+                    if (parent != null) 'In ${parent.name}',
+                    '$count file(s)',
+                    if (subCount > 0) '$subCount subfolder(s)',
+                  ];
+                  return Card(
+                    elevation: 0,
+                    margin: EdgeInsets.zero,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.outlineVariant.withValues(alpha: 0.45),
                       ),
                     ),
-                  ),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline_rounded),
-                    onPressed: () async {
-                      await db.deleteFolder(folder.id);
-                      ref
-                          .read(vaultRevisionProvider.notifier)
-                          .update((v) => v + 1);
-                    },
-                  ),
-                ),
+                    child: ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      leading: CircleAvatar(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        child: Icon(
+                          Icons.folder_rounded,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                      ),
+                      title: Text(
+                        folder.name,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(subtitleParts.join(' • ')),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DocumentsBrowserView(
+                            imagesOnly: false,
+                            includeAllFileTypes: true,
+                            showBackAppBar: true,
+                            initialFolderId: folder.id,
+                            customTitle: folder.name,
+                          ),
+                        ),
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Rename folder',
+                            icon: const Icon(
+                              Icons.drive_file_rename_outline_rounded,
+                            ),
+                            onPressed: () =>
+                                showRenameFolderDialog(context, ref, folder),
+                          ),
+                          IconButton(
+                            tooltip: 'Delete folder',
+                            icon: const Icon(Icons.delete_outline_rounded),
+                            onPressed: () async {
+                              await db.deleteFolder(folder.id);
+                              ref
+                                  .read(vaultRevisionProvider.notifier)
+                                  .update((v) => v + 1);
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               );
             },
           );
@@ -1143,189 +1311,6 @@ class FoldersManagerScreen extends ConsumerWidget {
       floatingActionButton: FloatingActionButton(
         onPressed: () => showCreateFolderDialog(context, ref),
         child: const Icon(Icons.create_new_folder_rounded),
-      ),
-    );
-  }
-}
-
-class PasswordsVaultScreen extends ConsumerStatefulWidget {
-  const PasswordsVaultScreen({super.key});
-
-  @override
-  ConsumerState<PasswordsVaultScreen> createState() =>
-      _PasswordsVaultScreenState();
-}
-
-class _PasswordsVaultScreenState extends ConsumerState<PasswordsVaultScreen> {
-  String _search = '';
-
-  Future<void> _addOrEditDialog({PasswordRow? entry}) async {
-    final security = ref.read(vaultSecurityProvider);
-    final titleCtrl = TextEditingController(text: entry?.title ?? '');
-    final userCtrl = TextEditingController(
-      text: entry == null ? '' : await security.decryptSensitive(entry.username),
-    );
-    final passCtrl = TextEditingController(
-      text: entry == null
-          ? ''
-          : await security.decryptText(entry.encryptedPassword),
-    );
-    final urlCtrl = TextEditingController(
-      text: entry == null ? '' : await security.decryptSensitive(entry.url),
-    );
-    if (!mounted) return;
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        scrollable: true,
-        title: Text(entry == null ? 'Add Password' : 'Edit Password'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: titleCtrl,
-              decoration: const InputDecoration(labelText: 'Service / Title'),
-            ),
-            TextField(
-              controller: userCtrl,
-              decoration: const InputDecoration(labelText: 'Username / Email'),
-            ),
-            TextField(
-              controller: passCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password'),
-            ),
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(labelText: 'Website URL'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (saved == true &&
-        titleCtrl.text.trim().isNotEmpty &&
-        passCtrl.text.isNotEmpty) {
-      final db = ref.read(databaseProvider);
-      final encUser = await security.encryptSensitive(userCtrl.text.trim());
-      final encPass = await security.encryptText(passCtrl.text);
-      final encUrl = await security.encryptSensitive(urlCtrl.text.trim());
-      if (entry == null) {
-        await db.addPassword(
-          title: titleCtrl.text.trim(),
-          username: encUser,
-          email: '',
-          encryptedPassword: encPass,
-          url: encUrl,
-          category: 'General',
-          encryptedNotes: await security.encryptText(''),
-        );
-      } else {
-        await db.updatePassword(
-          id: entry.id,
-          title: titleCtrl.text.trim(),
-          username: encUser,
-          email: '',
-          encryptedPassword: encPass,
-          url: encUrl,
-          category: entry.category,
-          encryptedNotes: entry.encryptedNotes,
-        );
-      }
-    }
-    titleCtrl.dispose();
-    userCtrl.dispose();
-    passCtrl.dispose();
-    urlCtrl.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final db = ref.watch(databaseProvider);
-    final security = ref.watch(vaultSecurityProvider);
-    return Scaffold(
-      appBar: AppBar(title: const Text('Password Vault')),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _addOrEditDialog(),
-        child: const Icon(Icons.add_rounded),
-      ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: LiquidGlassSearchBar(
-              hintText: 'Search saved credentials...',
-              onChanged: (v) => setState(() => _search = v.toLowerCase()),
-            ),
-          ),
-          Expanded(
-            child: StreamBuilder<List<PasswordRow>>(
-              stream: db.watchPasswords(),
-              builder: (_, snap) {
-                final items = (snap.data ?? const <PasswordRow>[])
-                    .where(
-                      (e) =>
-                          _search.isEmpty ||
-                          e.title.toLowerCase().contains(_search),
-                    )
-                    .toList();
-                if (items.isEmpty) {
-                  return const Center(child: Text('No saved passwords yet.'));
-                }
-                return ListView.separated(
-                  itemCount: items.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (_, i) {
-                    final item = items[i];
-                    return ListTile(
-                      leading: const CircleAvatar(child: Icon(Icons.key)),
-                      title: Text(item.title),
-                      onTap: () => _addOrEditDialog(entry: item),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: 'Copy password',
-                            icon: const Icon(Icons.copy_rounded),
-                            onPressed: () async {
-                              final plain = await security.decryptText(
-                                item.encryptedPassword,
-                              );
-                              await Clipboard.setData(
-                                ClipboardData(text: plain),
-                              );
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Password copied'),
-                                  ),
-                                );
-                              }
-                            },
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.delete_outline_rounded),
-                            onPressed: () => db.deletePassword(item.id),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-        ],
       ),
     );
   }

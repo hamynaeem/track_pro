@@ -1,10 +1,10 @@
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/providers.dart';
+import '../../core/services/native_file_import_service.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/liquid_glass.dart';
 import '../documents/documents_browser_view.dart';
@@ -20,45 +20,16 @@ class UploadCenterScreen extends ConsumerStatefulWidget {
 class _UploadCenterScreenState extends ConsumerState<UploadCenterScreen> {
   bool _picking = false;
 
-  String _categoryForExt(String ext) {
-    return switch (ext.toLowerCase()) {
-      'pdf' => 'PDF',
-      'jpg' || 'jpeg' || 'png' || 'webp' || 'gif' || 'bmp' || 'heic' =>
-        'Images',
-      'doc' || 'docx' || 'odt' || 'rtf' => 'Word',
-      'xls' || 'xlsx' || 'ods' || 'csv' => 'Excel',
-      'ppt' || 'pptx' || 'odp' => 'PowerPoint',
-      _ => 'Other',
-    };
-  }
-
-  String _mimeForExt(String ext) {
-    return switch (ext.toLowerCase()) {
-      'pdf' => 'application/pdf',
-      'jpg' || 'jpeg' => 'image/jpeg',
-      'png' => 'image/png',
-      'webp' => 'image/webp',
-      'doc' => 'application/msword',
-      'docx' =>
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'xls' => 'application/vnd.ms-excel',
-      'xlsx' =>
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'ppt' => 'application/vnd.ms-powerpoint',
-      'pptx' =>
-        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      'txt' => 'text/plain',
-      _ => 'application/octet-stream',
-    };
-  }
-
   Future<void> _pickAndUploadFiles() async {
     if (_picking) return;
     setState(() => _picking = true);
-    List<PlatformFile> picked = const [];
+    NativeFileImportResult? pickedResult;
     ref.read(externalActivityCountProvider.notifier).update((v) => v + 1);
     try {
-      picked = await FilePicker.pickFiles(allowMultiple: true);
+      pickedResult = await NativeFileImportService().pickAndImportFiles(
+        allowMultiple: true,
+        userScope: 'staging_upload',
+      );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -72,23 +43,36 @@ class _UploadCenterScreenState extends ConsumerState<UploadCenterScreen> {
       if (mounted) setState(() => _picking = false);
     }
 
-    if (picked.isEmpty) return;
+    if (pickedResult == null ||
+        pickedResult.cancelled ||
+        pickedResult.files.isEmpty) {
+      if (mounted &&
+          pickedResult != null &&
+          !pickedResult.cancelled &&
+          pickedResult.errors.isNotEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(pickedResult.errors.first)));
+      }
+      return;
+    }
+
+    final docsDir = await getApplicationDocumentsDirectory();
     final uploadManager = ref.read(uploadManagerProvider);
     final cloudEnabled = ref.read(cloudUploadEnabledProvider);
     var uploaded = 0;
     var duplicates = 0;
 
-    for (final pf in picked) {
-      final path = pf.path;
-      if (path == null || path.isEmpty) continue;
-      final ext = p.extension(pf.name).replaceFirst('.', '');
+    for (final pf in pickedResult.files) {
+      final stagedFile = resolveVaultFile(docsDir, pf.relativePath);
+      if (!await stagedFile.exists()) continue;
       final outcome = await uploadManager.uploadFile(
-        sourcePath: path,
-        originalName: pf.name,
-        mimeType: _mimeForExt(ext),
-        category: _categoryForExt(ext),
+        sourcePath: stagedFile.path,
+        originalName: pf.originalName,
+        mimeType: pf.mimeType,
+        category: pf.category,
         uploadToCloud: cloudEnabled,
-        deleteSourceAfterLocalCommit: false,
+        deleteSourceAfterLocalCommit: true,
       );
       if (outcome.duplicateSkipped) {
         duplicates++;
@@ -119,8 +103,8 @@ class _UploadCenterScreenState extends ConsumerState<UploadCenterScreen> {
     final currentToken = await api.getToken() ?? '';
     if (!mounted) return;
 
-    final urlCtrl = TextEditingController(text: api.baseUrl);
-    final tokenCtrl = TextEditingController(text: currentToken);
+    var urlVal = api.baseUrl;
+    var tokenVal = currentToken;
 
     final saved = await showDialog<bool>(
       context: context,
@@ -134,21 +118,23 @@ class _UploadCenterScreenState extends ConsumerState<UploadCenterScreen> {
               'Configure your backend or cloud storage API URL for real-time multipart uploads.',
             ),
             const SizedBox(height: 12),
-            TextField(
-              controller: urlCtrl,
+            TextFormField(
+              initialValue: urlVal,
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
                 labelText: 'Server Base URL',
                 hintText: 'https://your-server.example.com',
               ),
+              onChanged: (v) => urlVal = v,
             ),
             const SizedBox(height: 10),
-            TextField(
-              controller: tokenCtrl,
+            TextFormField(
+              initialValue: tokenVal,
               obscureText: true,
               decoration: const InputDecoration(
                 labelText: 'Auth Bearer Token (optional)',
               ),
+              onChanged: (v) => tokenVal = v,
             ),
           ],
         ),
@@ -164,10 +150,8 @@ class _UploadCenterScreenState extends ConsumerState<UploadCenterScreen> {
         ],
       ),
     );
-    final newUrl = urlCtrl.text.trim();
-    final newToken = tokenCtrl.text.trim();
-    urlCtrl.dispose();
-    tokenCtrl.dispose();
+    final newUrl = urlVal.trim();
+    final newToken = tokenVal.trim();
 
     if (saved == true && newUrl.isNotEmpty) {
       await api.setBaseUrl(newUrl);

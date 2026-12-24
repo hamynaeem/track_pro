@@ -1,11 +1,8 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/providers.dart';
-import 'core/services/native_bridge_service.dart';
 import 'features/authentication/auth_screen.dart';
 import 'features/authentication/pin_screen.dart';
 import 'features/dashboard/main_shell.dart';
@@ -183,51 +180,21 @@ class _VaultLifecycleState extends ConsumerState<VaultLifecycle>
     try {
       final db = ref.read(databaseProvider);
       await db.initialize();
-      final settings = await db.getAllSettings();
-
-      final themeVal = settings['theme'];
-      if (themeVal != null) {
-        ref.read(themeModeProvider.notifier).state = ThemeModeSetting.values
-            .firstWhere(
-              (s) => s.name == themeVal,
-              orElse: () => ThemeModeSetting.system,
-            );
-      }
-
-      final lockMins = int.tryParse(settings['autoLockMinutes'] ?? '');
-      if (lockMins != null && lockMins > 0) {
-        ref.read(autoLockMinutesProvider.notifier).state = lockMins;
-      }
-
-      ref.read(biometricUnlockProvider.notifier).state =
-          settings['biometricUnlock'] == 'true';
-      ref.read(autoBackupEnabledProvider.notifier).state =
-          settings['autoBackupEnabled'] == 'true';
-
-      if (settings['blockScreenshots'] == 'true') {
-        try {
-          await const MethodChannel(
-            'com.privatevault/device_storage',
-          ).invokeMethod<void>('setScreenshotProtection', {'enabled': true});
-        } catch (_) {}
-      }
-
-      final rawAppLock = settings['applock_config_v1'];
-      if (rawAppLock != null && rawAppLock.isNotEmpty) {
-        try {
-          final cfg = AppLockConfiguration.fromJson(
-            jsonDecode(rawAppLock) as Map<String, dynamic>,
-          );
-          ref.read(appLockConfigProvider.notifier).state = cfg;
-          await ref.read(nativeBridgeProvider).syncAppLockToNative(cfg);
-        } catch (_) {}
-      }
-
       final rememberedUser = await ref
           .read(authServiceProvider)
           .restoreRememberedSession();
       if (mounted) {
-        ref.read(currentUserProvider.notifier).state = rememberedUser;
+        await activateUserWorkspace(ref, rememberedUser);
+        if (rememberedUser != null) {
+          final blockShots = await db.getAppSetting('blockScreenshots');
+          if (blockShots == 'true') {
+            try {
+              await const MethodChannel(
+                'com.privatevault/device_storage',
+              ).invokeMethod<void>('setScreenshotProtection', {'enabled': true});
+            } catch (_) {}
+          }
+        }
       }
     } finally {
       if (mounted) {
@@ -247,6 +214,13 @@ class _VaultLifecycleState extends ConsumerState<VaultLifecycle>
     if (state == AppLifecycleState.paused) {
       if (ref.read(externalActivityCountProvider) == 0) {
         _backgroundAt = DateTime.now();
+        final timeoutMins = ref.read(autoLockMinutesProvider);
+        final cfg = ref.read(appLockConfigProvider);
+        // Lock immediately as soon as app goes to background or screen turns off
+        if (timeoutMins == 0 && cfg.lockSelfOnResume && cfg.hasSecret) {
+          ref.read(vaultSecurityProvider).lock();
+          ref.read(appLockedProvider.notifier).state = true;
+        }
       }
     }
     if (state == AppLifecycleState.resumed) {
@@ -254,13 +228,13 @@ class _VaultLifecycleState extends ConsumerState<VaultLifecycle>
         _backgroundAt = null;
         return;
       }
-      final elapsed = _backgroundAt == null
-          ? 0
-          : DateTime.now().difference(_backgroundAt!).inSeconds;
-      final timeout = ref.read(autoLockMinutesProvider) * 60;
+      final bgAt = _backgroundAt;
       _backgroundAt = null;
+      if (bgAt == null) return;
+      final elapsed = DateTime.now().difference(bgAt).inSeconds;
+      final timeoutSeconds = ref.read(autoLockMinutesProvider) * 60;
       final cfg = ref.read(appLockConfigProvider);
-      if (elapsed >= timeout && cfg.lockSelfOnResume && cfg.hasSecret) {
+      if (elapsed >= timeoutSeconds && cfg.lockSelfOnResume && cfg.hasSecret) {
         ref.read(vaultSecurityProvider).lock();
         ref.read(appLockedProvider.notifier).state = true;
       }

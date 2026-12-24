@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/auth/auth_service.dart';
+import '../../core/database/app_database.dart';
 import '../../core/providers.dart';
 import '../../core/widgets/liquid_glass.dart';
 
@@ -29,6 +30,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   bool _obscureConfirm = true;
   bool _submitting = false;
   String? _errorMessage;
+  List<UserRow> _existingUsers = const [];
 
   @override
   void initState() {
@@ -39,10 +41,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   Future<void> _checkFirstAccountState() async {
     final db = ref.read(databaseProvider);
     await db.initialize();
-    final hasUsers = await db.hasAnyUsers();
-    if (!hasUsers && mounted) {
-      setState(() => _isSignUp = true);
-    }
+    final users = await db.listUsers();
+    if (!mounted) return;
+    setState(() {
+      _existingUsers = users;
+      if (users.isEmpty) {
+        _isSignUp = true;
+      }
+    });
   }
 
   @override
@@ -80,7 +86,11 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               rememberSession: _rememberSession,
             );
       if (mounted) {
-        ref.read(currentUserProvider.notifier).state = user;
+        await activateUserWorkspace(
+          ref,
+          user,
+          isNewSignup: _isSignUp,
+        );
       }
     } on AuthValidationException catch (e) {
       if (mounted) setState(() => _errorMessage = e.message);
@@ -191,8 +201,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           ],
                           selected: {_isSignUp},
                           onSelectionChanged: (selection) {
+                            final nextIsSignUp = selection.first;
                             setState(() {
-                              _isSignUp = selection.first;
+                              if (!nextIsSignUp &&
+                                  _loginIdentifier.text.trim().isEmpty &&
+                                  _email.text.trim().isNotEmpty) {
+                                _loginIdentifier.text = _email.text.trim();
+                              }
+                              _isSignUp = nextIsSignUp;
                               _errorMessage = null;
                             });
                           },
@@ -202,6 +218,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           TextFormField(
                             key: const ValueKey('signup_fullname'),
                             controller: _fullName,
+                            textCapitalization: TextCapitalization.words,
                             textInputAction: TextInputAction.next,
                             decoration: const InputDecoration(
                               labelText: 'Full Name',
@@ -214,6 +231,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           TextFormField(
                             key: const ValueKey('signup_username'),
                             controller: _username,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            textCapitalization: TextCapitalization.none,
                             textInputAction: TextInputAction.next,
                             decoration: const InputDecoration(
                               labelText: 'Username',
@@ -227,6 +247,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                             key: const ValueKey('signup_email'),
                             controller: _email,
                             keyboardType: TextInputType.emailAddress,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            textCapitalization: TextCapitalization.none,
                             textInputAction: TextInputAction.next,
                             decoration: const InputDecoration(
                               labelText: 'Email Address',
@@ -236,17 +259,87 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                             validator: AuthService.validateEmail,
                           ),
                         ] else ...[
+                          if (_existingUsers.isNotEmpty) ...[
+                            Text(
+                              'Saved accounts on this device (tap to fill):',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: _existingUsers.map((u) {
+                                  final selected =
+                                      _loginIdentifier.text
+                                              .trim()
+                                              .toLowerCase() ==
+                                          u.email.toLowerCase() ||
+                                      _loginIdentifier.text
+                                              .trim()
+                                              .replaceFirst(
+                                                RegExp(r'^@+'),
+                                                '',
+                                              )
+                                              .toLowerCase() ==
+                                          u.username.toLowerCase();
+                                  return Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: ActionChip(
+                                      avatar: CircleAvatar(
+                                        backgroundColor: Color(u.avatarColor),
+                                        child: Text(
+                                          u.fullName.isNotEmpty
+                                              ? u.fullName[0].toUpperCase()
+                                              : u.username[0].toUpperCase(),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ),
+                                      backgroundColor: selected
+                                          ? scheme.primaryContainer
+                                          : null,
+                                      label: Text(
+                                        '@${u.username}',
+                                        style: TextStyle(
+                                          fontWeight: selected
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        setState(() {
+                                          _loginIdentifier.text = u.email;
+                                          _errorMessage = null;
+                                        });
+                                      },
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
                           TextFormField(
                             key: const ValueKey('login_identifier'),
                             controller: _loginIdentifier,
+                            keyboardType: TextInputType.emailAddress,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            textCapitalization: TextCapitalization.none,
                             textInputAction: TextInputAction.next,
                             decoration: const InputDecoration(
-                              labelText: 'Username or Email',
+                              labelText: 'Email, Username, or Full Name',
                               prefixIcon: Icon(Icons.person_outline_rounded),
                               border: OutlineInputBorder(),
                             ),
                             validator: (v) => (v == null || v.trim().isEmpty)
-                                ? 'Enter your username or email'
+                                ? 'Enter your email or username'
                                 : null,
                           ),
                         ],
@@ -255,6 +348,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           key: const ValueKey('auth_password'),
                           controller: _password,
                           obscureText: _obscurePassword,
+                          keyboardType: TextInputType.visiblePassword,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          textCapitalization: TextCapitalization.none,
                           textInputAction: _isSignUp
                               ? TextInputAction.next
                               : TextInputAction.done,
@@ -294,6 +391,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                             key: const ValueKey('signup_confirm_password'),
                             controller: _confirmPassword,
                             obscureText: _obscureConfirm,
+                            keyboardType: TextInputType.visiblePassword,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            textCapitalization: TextCapitalization.none,
                             textInputAction: TextInputAction.done,
                             onFieldSubmitted: (_) => _submit(),
                             decoration: InputDecoration(
@@ -317,7 +418,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                               if (v == null || v.isEmpty) {
                                 return 'Please confirm your password';
                               }
-                              if (v != _password.text) {
+                              if (v.trim() != _password.text.trim()) {
                                 return 'Passwords do not match';
                               }
                               return null;

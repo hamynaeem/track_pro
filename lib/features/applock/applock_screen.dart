@@ -87,10 +87,10 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
   }
 
   Future<bool> _configurePinDialog() async {
-    final pinCtrl = TextEditingController();
-    final confirmCtrl = TextEditingController();
+    var pinVal = '';
+    var confirmVal = '';
     String? err;
-    final ok = await showDialog<bool>(
+    final chosenPin = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (_, setDialogState) => AlertDialog(
@@ -101,8 +101,7 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
             children: [
               const Text('Choose a 4 to 8 digit PIN for AppLock protection.'),
               const SizedBox(height: 12),
-              TextField(
-                controller: pinCtrl,
+              TextFormField(
                 obscureText: true,
                 keyboardType: TextInputType.number,
                 maxLength: 8,
@@ -110,10 +109,10 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
                   labelText: 'New PIN',
                   border: OutlineInputBorder(),
                 ),
+                onChanged: (v) => pinVal = v,
               ),
               const SizedBox(height: 8),
-              TextField(
-                controller: confirmCtrl,
+              TextFormField(
                 obscureText: true,
                 keyboardType: TextInputType.number,
                 maxLength: 8,
@@ -121,6 +120,7 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
                   labelText: 'Confirm PIN',
                   border: OutlineInputBorder(),
                 ),
+                onChanged: (v) => confirmVal = v,
               ),
               if (err != null) ...[
                 const SizedBox(height: 8),
@@ -133,21 +133,21 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
+              onPressed: () => Navigator.pop(ctx),
               child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () {
-                final pin = pinCtrl.text.trim();
+                final pin = pinVal.trim();
                 if (!RegExp(r'^\d{4,8}$').hasMatch(pin)) {
                   setDialogState(() => err = 'PIN must be 4 to 8 digits');
                   return;
                 }
-                if (pin != confirmCtrl.text.trim()) {
+                if (pin != confirmVal.trim()) {
                   setDialogState(() => err = 'PIN entries do not match');
                   return;
                 }
-                Navigator.pop(ctx, true);
+                Navigator.pop(ctx, pin);
               },
               child: const Text('Save PIN'),
             ),
@@ -155,10 +155,7 @@ class _AppLockScreenState extends ConsumerState<AppLockScreen>
         ),
       ),
     );
-    final chosenPin = pinCtrl.text.trim();
-    pinCtrl.dispose();
-    confirmCtrl.dispose();
-    if (ok != true) return false;
+    if (chosenPin == null || chosenPin.isEmpty) return false;
 
     final salt = _generateSalt();
     final hash = await NativeBridgeService.hashAppLockSecret(chosenPin, salt);

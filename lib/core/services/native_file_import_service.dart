@@ -14,6 +14,7 @@ class NativeImportedFile {
     required this.mimeType,
     required this.sizeBytes,
     required this.category,
+    this.sourceFolder,
   });
 
   factory NativeImportedFile.fromMap(Map<Object?, Object?> map) {
@@ -22,6 +23,7 @@ class NativeImportedFile {
     final relativePath = map['relativePath'] as String?;
     final mimeType = map['mimeType'] as String?;
     final category = map['category'] as String?;
+    final sourceFolder = (map['sourceFolder'] as String?)?.trim();
     final sizeBytes = map['sizeBytes'];
     if (originalName == null ||
         storedName == null ||
@@ -38,6 +40,9 @@ class NativeImportedFile {
       mimeType: mimeType,
       sizeBytes: sizeBytes,
       category: category,
+      sourceFolder: (sourceFolder != null && sourceFolder.isNotEmpty)
+          ? sourceFolder
+          : null,
     );
   }
 
@@ -47,6 +52,7 @@ class NativeImportedFile {
   final String mimeType;
   final int sizeBytes;
   final String category;
+  final String? sourceFolder;
 }
 
 class NativeFileImportResult {
@@ -66,8 +72,12 @@ class NativeFileImportService {
 
   Future<NativeFileImportResult> pickAndImportFiles({
     bool allowMultiple = true,
+    String userScope = 'u_0',
   }) async {
-    final response = await _invokePicker({'allowMultiple': allowMultiple});
+    final response = await _invokePicker({
+      'allowMultiple': allowMultiple,
+      'userScope': userScope,
+    });
     if (response == null) {
       throw const FormatException('Native file picker returned no response');
     }
@@ -110,6 +120,32 @@ class NativeFileImportService {
     return imported;
   }
 
+  Future<NativeImportedFile?> pickCsvFile({String userScope = 'u_0'}) async {
+    final response = await _invokePicker({
+      'allowMultiple': false,
+      'mode': 'csv',
+      'userScope': userScope,
+    });
+    if (response == null || response['cancelled'] == true) {
+      return null;
+    }
+    final rawErrors = response['errors'];
+    final rawFiles = response['files'];
+    if ((rawFiles is! List || rawFiles.isEmpty) &&
+        rawErrors is List &&
+        rawErrors.isNotEmpty) {
+      throw FormatException('${rawErrors.first}');
+    }
+    if (rawFiles is! List || rawFiles.isEmpty || rawFiles.first is! Map) {
+      return null;
+    }
+    final imported = NativeImportedFile.fromMap(
+      Map<Object?, Object?>.from(rawFiles.first as Map),
+    );
+    _normalizeAndValidateSegments(imported.relativePath);
+    return imported;
+  }
+
   Future<Map<Object?, Object?>?> _invokePicker(
     Map<String, Object> arguments,
   ) async {
@@ -136,11 +172,14 @@ class NativeFileImportService {
     AppDatabase database, {
     int? folderId,
   }) async {
-    final result = await pickAndImportFiles();
+    final result = await pickAndImportFiles(
+      userScope: database.userStorageScope,
+    );
     if (result.cancelled || result.files.isEmpty) {
       return result;
     }
     final directory = await getApplicationDocumentsDirectory();
+    final folderCache = <String, int>{};
     for (final imported in result.files) {
       final segments = _normalizeAndValidateSegments(imported.relativePath);
       final normalizedRelativePath = p.posix.joinAll(segments);
@@ -152,6 +191,17 @@ class NativeFileImportService {
           normalizedRelativePath,
         );
       }
+      int? effectiveFolderId = folderId;
+      if (effectiveFolderId == null &&
+          imported.sourceFolder != null &&
+          imported.sourceFolder!.isNotEmpty) {
+        final key = imported.sourceFolder!.toLowerCase();
+        effectiveFolderId =
+            folderCache[key] ??
+            (folderCache[key] = await database.ensureRootFolder(
+              imported.sourceFolder!,
+            ));
+      }
       await database.importDocument(
         name: imported.storedName,
         originalName: imported.originalName,
@@ -159,7 +209,7 @@ class NativeFileImportService {
         mimeType: imported.mimeType,
         sizeBytes: imported.sizeBytes,
         category: imported.category,
-        folderId: folderId,
+        folderId: effectiveFolderId,
       );
     }
     return result;

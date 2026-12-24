@@ -160,8 +160,8 @@ class UploadRecordRow {
   final String category;
   final int sizeBytes;
   final int uploadedBytes;
-  final String target; // 'local' | 'local_and_cloud' | 'cloud'
-  final String status; // 'queued' | 'uploading' | 'completed' | 'failed' | 'cancelled'
+  final String target;
+  final String status;
   final String? sha256Hash;
   final String? errorMessage;
   final DateTime createdAt;
@@ -243,8 +243,29 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<void>? _ready;
 
-  /// Opens the native SQLite connection and executes a harmless read before
-  /// any repository operation. This is idempotent and never recreates data.
+  /// Scopes all user-owned queries, inserts, deletes, backups, and settings
+  /// to the currently authenticated user account (`0` in standalone unit tests
+  /// where no user account is signed in, `-1` when explicitly logged out).
+  int _activeUserId = 0;
+
+  int get activeUserId => _activeUserId;
+  String get userStorageScope => 'u_${_activeUserId < 0 ? 0 : _activeUserId}';
+
+  void setActiveUser(int? userId) {
+    final nextId = userId ?? -1;
+    if (_activeUserId == nextId) return;
+    _activeUserId = nextId;
+    notifyTablesUpdated(const [
+      'folders',
+      'documents',
+      'recent_files',
+      'password_entries',
+      'backup_history',
+      'upload_history',
+      'app_settings',
+    ]);
+  }
+
   Future<void> initialize() => _ready ??= _initialize();
 
   Future<void> _initialize() async {
@@ -256,7 +277,7 @@ class AppDatabase extends GeneratedDatabase {
   Iterable<TableInfo<Table, dynamic>> get allTables => const [];
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -265,6 +286,7 @@ class AppDatabase extends GeneratedDatabase {
       await _createCoreTables();
       await _createV3Tables();
       await _createV4Tables();
+      await _createV5Indexes();
     },
     onUpgrade: (m, from, to) async {
       await customStatement('PRAGMA foreign_keys = ON');
@@ -295,27 +317,83 @@ class AppDatabase extends GeneratedDatabase {
         await _addColumnIfMissing('documents', 'sha256_hash', 'TEXT');
         await _createV4Tables();
       }
+      if (from < 5) {
+        await _addColumnIfMissing(
+          'folders',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _addColumnIfMissing(
+          'documents',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _addColumnIfMissing(
+          'password_entries',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _addColumnIfMissing(
+          'backup_history',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _addColumnIfMissing(
+          'upload_history',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _addColumnIfMissing(
+          'categories',
+          'user_id',
+          'INTEGER NOT NULL DEFAULT 0',
+        );
+        await _createV5Indexes();
+
+        // Assign pre-existing legacy rows (`user_id = 0`) to the original
+        // first user account so existing user keeps all their data on Sign In,
+        // while any newly created user account starts 100% empty and clean!
+        final firstUser = await customSelect(
+          'SELECT id FROM users ORDER BY id ASC LIMIT 1',
+        ).getSingleOrNull();
+        final ownerId = firstUser?.read<int>('id');
+        if (ownerId != null && ownerId > 0) {
+          for (final table in const [
+            'folders',
+            'documents',
+            'password_entries',
+            'backup_history',
+            'upload_history',
+            'categories',
+          ]) {
+            await customStatement(
+              'UPDATE $table SET user_id = ? WHERE user_id = 0',
+              [ownerId],
+            );
+          }
+        }
+      }
     },
   );
 
   Future<void> _createCoreTables() async {
     await customStatement(
-      'CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, parent_id INTEGER, is_favourite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, FOREIGN KEY(parent_id) REFERENCES folders(id) ON DELETE SET NULL)',
+      'CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, parent_id INTEGER, is_favourite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, FOREIGN KEY(parent_id) REFERENCES folders(id) ON DELETE SET NULL)',
     );
     await customStatement(
-      'CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, original_name TEXT NOT NULL, relative_path TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, folder_id INTEGER, is_favourite INTEGER NOT NULL DEFAULT 0, is_scanned INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT "Other", source_uri TEXT, sha256_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL)',
+      "CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, original_name TEXT NOT NULL, relative_path TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, folder_id INTEGER, is_favourite INTEGER NOT NULL DEFAULT 0, is_scanned INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT 'Other', source_uri TEXT, sha256_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL)",
     );
     await customStatement(
-      'CREATE TABLE password_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, username TEXT NOT NULL DEFAULT "", email TEXT NOT NULL DEFAULT "", encrypted_password TEXT NOT NULL, url TEXT NOT NULL DEFAULT "", category TEXT NOT NULL DEFAULT "General", encrypted_notes TEXT NOT NULL DEFAULT "", is_favourite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
+      "CREATE TABLE password_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', encrypted_password TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'General', encrypted_notes TEXT NOT NULL DEFAULT '', is_favourite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     );
     await customStatement(
-      'CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, type TEXT NOT NULL)',
+      'CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, type TEXT NOT NULL)',
     );
     await customStatement(
       'CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
     );
     await customStatement(
-      'CREATE TABLE backup_history (id INTEGER PRIMARY KEY AUTOINCREMENT, file_name TEXT NOT NULL, file_path TEXT, size_bytes INTEGER NOT NULL, item_count INTEGER NOT NULL DEFAULT 0, is_automatic INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, successful INTEGER NOT NULL DEFAULT 0)',
+      'CREATE TABLE backup_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 0, file_name TEXT NOT NULL, file_path TEXT, size_bytes INTEGER NOT NULL, item_count INTEGER NOT NULL DEFAULT 0, is_automatic INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, successful INTEGER NOT NULL DEFAULT 0)',
     );
     await customStatement(
       'CREATE TABLE document_tags (id INTEGER PRIMARY KEY AUTOINCREMENT, document_id INTEGER NOT NULL, tag TEXT NOT NULL, FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE)',
@@ -360,15 +438,16 @@ class AppDatabase extends GeneratedDatabase {
     await customStatement(
       'CREATE TABLE IF NOT EXISTS upload_history ('
       'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+      'user_id INTEGER NOT NULL DEFAULT 0, '
       'file_name TEXT NOT NULL, '
       'source_path TEXT, '
       'document_id INTEGER, '
       'mime_type TEXT NOT NULL, '
-      'category TEXT NOT NULL DEFAULT "Other", '
+      "category TEXT NOT NULL DEFAULT 'Other', "
       'size_bytes INTEGER NOT NULL, '
       'uploaded_bytes INTEGER NOT NULL DEFAULT 0, '
-      'target TEXT NOT NULL DEFAULT "local", '
-      'status TEXT NOT NULL DEFAULT "queued", '
+      "target TEXT NOT NULL DEFAULT 'local', "
+      "status TEXT NOT NULL DEFAULT 'queued', "
       'sha256_hash TEXT, '
       'error_message TEXT, '
       'created_at INTEGER NOT NULL, '
@@ -383,6 +462,24 @@ class AppDatabase extends GeneratedDatabase {
     );
   }
 
+  Future<void> _createV5Indexes() async {
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS documents_user_idx ON documents(user_id, created_at DESC)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS folders_user_idx ON folders(user_id, name)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS passwords_user_idx ON password_entries(user_id)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS uploads_user_idx ON upload_history(user_id, created_at DESC)',
+    );
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS backups_user_idx ON backup_history(user_id, created_at DESC)',
+    );
+  }
+
   Future<void> _addColumnIfMissing(
     String table,
     String column,
@@ -391,7 +488,9 @@ class AppDatabase extends GeneratedDatabase {
     final info = await customSelect('PRAGMA table_info($table)').get();
     final exists = info.any((row) => row.read<String>('name') == column);
     if (!exists) {
-      await customStatement('ALTER TABLE $table ADD COLUMN $column $definition');
+      await customStatement(
+        'ALTER TABLE $table ADD COLUMN $column $definition',
+      );
     }
   }
 
@@ -399,7 +498,9 @@ class AppDatabase extends GeneratedDatabase {
 
   // --- Users ---
   Future<bool> hasAnyUsers() async {
-    final row = await customSelect('SELECT COUNT(*) AS c FROM users').getSingle();
+    final row = await customSelect(
+      'SELECT COUNT(*) AS c FROM users',
+    ).getSingle();
     return row.read<int>('c') > 0;
   }
 
@@ -423,13 +524,45 @@ class AppDatabase extends GeneratedDatabase {
     return row == null ? null : _mapUser(row);
   }
 
+  Future<List<UserRow>> listUsers() async {
+    final rows = await customSelect(
+      'SELECT * FROM users ORDER BY updated_at DESC, id DESC',
+    ).get();
+    return rows.map(_mapUser).toList();
+  }
+
   Future<UserRow?> findUserByUsernameOrEmail(String identifier) async {
-    final trimmed = identifier.trim();
-    final row = await customSelect(
-      'SELECT * FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?) LIMIT 1',
-      variables: [Variable.withString(trimmed), Variable.withString(trimmed)],
-    ).getSingleOrNull();
-    return row == null ? null : _mapUser(row);
+    final matches = await findUsersForLogin(identifier);
+    return matches.isEmpty ? null : matches.first;
+  }
+
+  Future<List<UserRow>> findUsersForLogin(String identifier) async {
+    final cleaned = identifier
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
+        .trim();
+    if (cleaned.isEmpty) return const [];
+    final withoutAt = cleaned.replaceFirst(RegExp(r'^@+'), '').trim();
+    final rows = await customSelect(
+      'SELECT * FROM users '
+      'WHERE lower(trim(email)) = lower(?) '
+      'OR lower(trim(username)) = lower(?) '
+      'OR lower(trim(username)) = lower(?) '
+      'OR lower(trim(full_name)) = lower(?) '
+      'ORDER BY CASE '
+      '  WHEN lower(trim(email)) = lower(?) THEN 0 '
+      '  WHEN lower(trim(username)) = lower(?) THEN 1 '
+      '  ELSE 2 '
+      'END, id ASC',
+      variables: [
+        Variable.withString(cleaned),
+        Variable.withString(cleaned),
+        Variable.withString(withoutAt),
+        Variable.withString(cleaned),
+        Variable.withString(cleaned),
+        Variable.withString(withoutAt),
+      ],
+    ).get();
+    return rows.map(_mapUser).toList();
   }
 
   Future<bool> isUsernameTaken(String username, {int? excludeUserId}) async {
@@ -519,7 +652,7 @@ class AppDatabase extends GeneratedDatabase {
     const ['users'],
   );
 
-  // --- Folders ---
+  // --- Folders (scoped to _activeUserId) ---
   Stream<List<FolderRow>> watchFolders() async* {
     yield await _readFolders();
     await for (final _ in tableUpdates(
@@ -531,7 +664,8 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<List<FolderRow>> _readFolders() async {
     final rows = await customSelect(
-      'SELECT id, name, parent_id, is_favourite, created_at FROM folders ORDER BY name',
+      'SELECT id, name, parent_id, is_favourite, created_at FROM folders WHERE user_id = ? ORDER BY name',
+      variables: [Variable.withInt(_activeUserId)],
     ).get();
     return rows
         .map(
@@ -548,7 +682,55 @@ class AppDatabase extends GeneratedDatabase {
         .toList();
   }
 
-  // --- Documents ---
+  Future<bool> folderExistsInParent(
+    String name, {
+    int? parentId,
+    int? excludeId,
+  }) async {
+    final row = await customSelect(
+      excludeId == null
+          ? 'SELECT COUNT(*) AS c FROM folders WHERE user_id = ? AND parent_id IS ? AND lower(name) = lower(?)'
+          : 'SELECT COUNT(*) AS c FROM folders WHERE user_id = ? AND parent_id IS ? AND lower(name) = lower(?) AND id != ?',
+      variables: [
+        Variable.withInt(_activeUserId),
+        parentId == null
+            ? const Variable<int>(null)
+            : Variable.withInt(parentId),
+        Variable.withString(name.trim()),
+        if (excludeId != null) Variable.withInt(excludeId),
+      ],
+    ).getSingle();
+    return row.read<int>('c') > 0;
+  }
+
+  /// Finds or creates a root-level folder (such as 'Camera Photos',
+  /// 'Screenshots', 'WhatsApp', 'Downloads', or 'PDFs') for the active user
+  /// and returns its folder ID.
+  Future<int> ensureRootFolder(String name) async {
+    final trimmed = name.trim();
+    final existing = await customSelect(
+      'SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND lower(name) = lower(?) LIMIT 1',
+      variables: [
+        Variable.withInt(_activeUserId),
+        Variable.withString(trimmed),
+      ],
+    ).getSingleOrNull();
+    if (existing != null) {
+      return existing.read<int>('id');
+    }
+    final id = await customInsert(
+      'INSERT INTO folders(user_id, name, parent_id, created_at) VALUES (?, ?, NULL, ?)',
+      variables: [
+        Variable.withInt(_activeUserId),
+        Variable.withString(trimmed),
+        Variable.withInt(DateTime.now().millisecondsSinceEpoch),
+      ],
+    );
+    _notifyTables(const ['folders']);
+    return id;
+  }
+
+  // --- Documents (scoped to _activeUserId) ---
   DocumentRow _mapDocument(QueryRow r) {
     final createdMs = r.read<int>('created_at');
     final updatedMs = r.readNullable<int>('updated_at') ?? createdMs;
@@ -586,15 +768,16 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<List<DocumentRow>> _readDocuments() async {
     final rows = await customSelect(
-      'SELECT $_docSelectColumns FROM documents ORDER BY created_at DESC',
+      'SELECT $_docSelectColumns FROM documents WHERE user_id = ? ORDER BY created_at DESC',
+      variables: [Variable.withInt(_activeUserId)],
     ).get();
     return rows.map(_mapDocument).toList();
   }
 
   Future<DocumentRow?> findDocumentById(int id) async {
     final row = await customSelect(
-      'SELECT $_docSelectColumns FROM documents WHERE id = ? LIMIT 1',
-      variables: [Variable.withInt(id)],
+      'SELECT $_docSelectColumns FROM documents WHERE id = ? AND user_id = ? LIMIT 1',
+      variables: [Variable.withInt(id), Variable.withInt(_activeUserId)],
     ).getSingleOrNull();
     return row == null ? null : _mapDocument(row);
   }
@@ -602,16 +785,22 @@ class AppDatabase extends GeneratedDatabase {
   Future<DocumentRow?> findDocumentBySha256(String sha256Hash) async {
     if (sha256Hash.isEmpty) return null;
     final row = await customSelect(
-      'SELECT $_docSelectColumns FROM documents WHERE sha256_hash = ? LIMIT 1',
-      variables: [Variable.withString(sha256Hash)],
+      'SELECT $_docSelectColumns FROM documents WHERE sha256_hash = ? AND user_id = ? LIMIT 1',
+      variables: [
+        Variable.withString(sha256Hash),
+        Variable.withInt(_activeUserId),
+      ],
     ).getSingleOrNull();
     return row == null ? null : _mapDocument(row);
   }
 
   Future<DocumentRow?> findDocumentBySourceUri(String sourceUri) async {
     final row = await customSelect(
-      'SELECT $_docSelectColumns FROM documents WHERE source_uri = ? LIMIT 1',
-      variables: [Variable.withString(sourceUri)],
+      'SELECT $_docSelectColumns FROM documents WHERE source_uri = ? AND user_id = ? LIMIT 1',
+      variables: [
+        Variable.withString(sourceUri),
+        Variable.withInt(_activeUserId),
+      ],
     ).getSingleOrNull();
     return row == null ? null : _mapDocument(row);
   }
@@ -621,8 +810,9 @@ class AppDatabase extends GeneratedDatabase {
     int sizeBytes,
   ) async {
     final row = await customSelect(
-      'SELECT $_docSelectColumns FROM documents WHERE lower(original_name) = lower(?) AND size_bytes = ? LIMIT 1',
+      'SELECT $_docSelectColumns FROM documents WHERE user_id = ? AND lower(original_name) = lower(?) AND size_bytes = ? LIMIT 1',
       variables: [
+        Variable.withInt(_activeUserId),
         Variable.withString(originalName),
         Variable.withInt(sizeBytes),
       ],
@@ -630,7 +820,7 @@ class AppDatabase extends GeneratedDatabase {
     return row == null ? null : _mapDocument(row);
   }
 
-  // --- Recent Files ---
+  // --- Recent Files (scoped via document owner _activeUserId) ---
   Stream<List<RecentFileRow>> watchRecentFiles({int limit = 20}) async* {
     yield await _readRecentFiles(limit: limit);
     await for (final _ in tableUpdates()) {
@@ -642,13 +832,14 @@ class AppDatabase extends GeneratedDatabase {
     final rows = await customSelect(
       'SELECT d.id, d.name, d.original_name, d.relative_path, d.mime_type, '
       'd.size_bytes, d.folder_id, d.is_favourite, d.is_scanned, d.category, '
-      'd.created_at, d.updated_at, d.source_uri, '
+      'd.created_at, d.updated_at, d.source_uri, d.sha256_hash, '
       'rf.last_opened_at, rf.open_count '
       'FROM recent_files rf '
       'INNER JOIN documents d ON d.id = rf.document_id '
+      'WHERE d.user_id = ? '
       'ORDER BY rf.last_opened_at DESC '
       'LIMIT ?',
-      variables: [Variable.withInt(limit)],
+      variables: [Variable.withInt(_activeUserId), Variable.withInt(limit)],
     ).get();
     return rows
         .map(
@@ -682,14 +873,15 @@ class AppDatabase extends GeneratedDatabase {
     const ['recent_files'],
   );
 
-  /// Clears recent history ONLY; never deletes underlying document records or files.
+  /// Clears recent history ONLY for the currently signed-in user; never deletes
+  /// underlying documents or another user's recent history.
   Future<void> clearRecentFiles() => _writeAndNotify(
-    'DELETE FROM recent_files',
-    const [],
+    'DELETE FROM recent_files WHERE document_id IN (SELECT id FROM documents WHERE user_id = ?)',
+    [_activeUserId],
     const ['recent_files'],
   );
 
-  // --- Backup History ---
+  // --- Backup History (scoped to _activeUserId) ---
   Stream<List<BackupRecordRow>> watchBackupHistory() async* {
     yield await _readBackupHistory();
     await for (final _ in tableUpdates(
@@ -701,7 +893,8 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<List<BackupRecordRow>> _readBackupHistory() async {
     final rows = await customSelect(
-      'SELECT id, file_name, file_path, size_bytes, item_count, is_automatic, created_at, successful FROM backup_history ORDER BY created_at DESC',
+      'SELECT id, file_name, file_path, size_bytes, item_count, is_automatic, created_at, successful FROM backup_history WHERE user_id = ? ORDER BY created_at DESC',
+      variables: [Variable.withInt(_activeUserId)],
     ).get();
     return rows
         .map(
@@ -730,8 +923,9 @@ class AppDatabase extends GeneratedDatabase {
     bool successful = true,
   }) async {
     final id = await customInsert(
-      'INSERT INTO backup_history(file_name, file_path, size_bytes, item_count, is_automatic, created_at, successful) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO backup_history(user_id, file_name, file_path, size_bytes, item_count, is_automatic, created_at, successful) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       variables: [
+        Variable.withInt(_activeUserId),
         Variable.withString(fileName),
         filePath == null
             ? const Variable<String>(null)
@@ -748,12 +942,12 @@ class AppDatabase extends GeneratedDatabase {
   }
 
   Future<void> deleteBackupRecord(int id) => _writeAndNotify(
-    'DELETE FROM backup_history WHERE id = ?',
-    [id],
+    'DELETE FROM backup_history WHERE id = ? AND user_id = ?',
+    [id, _activeUserId],
     const ['backup_history'],
   );
 
-  // --- Upload History ---
+  // --- Upload History (scoped to _activeUserId) ---
   UploadRecordRow _mapUploadRecord(QueryRow r) => UploadRecordRow(
     id: r.read<int>('id'),
     fileName: r.read<String>('file_name'),
@@ -782,16 +976,16 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<List<UploadRecordRow>> _readUploadHistory({int limit = 100}) async {
     final rows = await customSelect(
-      'SELECT * FROM upload_history ORDER BY created_at DESC LIMIT ?',
-      variables: [Variable.withInt(limit)],
+      'SELECT * FROM upload_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
+      variables: [Variable.withInt(_activeUserId), Variable.withInt(limit)],
     ).get();
     return rows.map(_mapUploadRecord).toList();
   }
 
   Future<UploadRecordRow?> findUploadRecordById(int id) async {
     final row = await customSelect(
-      'SELECT * FROM upload_history WHERE id = ? LIMIT 1',
-      variables: [Variable.withInt(id)],
+      'SELECT * FROM upload_history WHERE id = ? AND user_id = ? LIMIT 1',
+      variables: [Variable.withInt(id), Variable.withInt(_activeUserId)],
     ).getSingleOrNull();
     return row == null ? null : _mapUploadRecord(row);
   }
@@ -802,10 +996,12 @@ class AppDatabase extends GeneratedDatabase {
   ) async {
     if (sha256Hash.isEmpty) return null;
     final row = await customSelect(
-      'SELECT * FROM upload_history WHERE sha256_hash = ? AND target = ? AND status = "completed" LIMIT 1',
+      'SELECT * FROM upload_history WHERE user_id = ? AND sha256_hash = ? AND target = ? AND status = ? LIMIT 1',
       variables: [
+        Variable.withInt(_activeUserId),
         Variable.withString(sha256Hash),
         Variable.withString(target),
+        Variable.withString('completed'),
       ],
     ).getSingleOrNull();
     return row == null ? null : _mapUploadRecord(row);
@@ -824,8 +1020,9 @@ class AppDatabase extends GeneratedDatabase {
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final id = await customInsert(
-      'INSERT INTO upload_history(file_name, source_path, document_id, mime_type, category, size_bytes, uploaded_bytes, target, status, sha256_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)',
+      'INSERT INTO upload_history(user_id, file_name, source_path, document_id, mime_type, category, size_bytes, uploaded_bytes, target, status, sha256_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)',
       variables: [
+        Variable.withInt(_activeUserId),
         Variable.withString(fileName),
         sourcePath == null
             ? const Variable<String>(null)
@@ -866,7 +1063,7 @@ class AppDatabase extends GeneratedDatabase {
     String? sha256Hash,
     String? preservedSourcePath,
   }) => _writeAndNotify(
-    'UPDATE upload_history SET uploaded_bytes = ?, document_id = COALESCE(?, document_id), sha256_hash = COALESCE(?, sha256_hash), source_path = ?, status = "completed", error_message = NULL, updated_at = ? WHERE id = ?',
+    "UPDATE upload_history SET uploaded_bytes = ?, document_id = COALESCE(?, document_id), sha256_hash = COALESCE(?, sha256_hash), source_path = ?, status = 'completed', error_message = NULL, updated_at = ? WHERE id = ?",
     [
       sizeBytes,
       documentId,
@@ -882,30 +1079,30 @@ class AppDatabase extends GeneratedDatabase {
     required int id,
     required String errorMessage,
   }) => _writeAndNotify(
-    'UPDATE upload_history SET status = "failed", error_message = ?, updated_at = ? WHERE id = ?',
+    "UPDATE upload_history SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
     [errorMessage, DateTime.now().millisecondsSinceEpoch, id],
     const ['upload_history'],
   );
 
   Future<void> cancelUploadRecord(int id) => _writeAndNotify(
-    'UPDATE upload_history SET status = "cancelled", error_message = "Cancelled by user", updated_at = ? WHERE id = ?',
+    "UPDATE upload_history SET status = 'cancelled', error_message = 'Cancelled by user', updated_at = ? WHERE id = ?",
     [DateTime.now().millisecondsSinceEpoch, id],
     const ['upload_history'],
   );
 
   Future<void> deleteUploadRecord(int id) => _writeAndNotify(
-    'DELETE FROM upload_history WHERE id = ?',
-    [id],
+    'DELETE FROM upload_history WHERE id = ? AND user_id = ?',
+    [id, _activeUserId],
     const ['upload_history'],
   );
 
   Future<void> clearCompletedUploadHistory() => _writeAndNotify(
-    'DELETE FROM upload_history WHERE status IN ("completed", "cancelled")',
-    const [],
+    "DELETE FROM upload_history WHERE user_id = ? AND status IN ('completed', 'cancelled')",
+    [_activeUserId],
     const ['upload_history'],
   );
 
-  // --- Passwords ---
+  // --- Passwords (scoped to _activeUserId) ---
   Stream<List<PasswordRow>> watchPasswords() async* {
     yield await _readPasswords();
     await for (final _ in tableUpdates(
@@ -917,7 +1114,8 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<List<PasswordRow>> _readPasswords() async {
     final rows = await customSelect(
-      'SELECT id, title, username, email, encrypted_password, url, category, encrypted_notes, is_favourite, created_at, updated_at FROM password_entries ORDER BY title',
+      'SELECT id, title, username, email, encrypted_password, url, category, encrypted_notes, is_favourite, created_at, updated_at FROM password_entries WHERE user_id = ? ORDER BY title',
+      variables: [Variable.withInt(_activeUserId)],
     ).get();
     return rows
         .map(
@@ -950,17 +1148,57 @@ class AppDatabase extends GeneratedDatabase {
     _notifyTables(tableNames);
   }
 
-  // --- Settings ---
+  // --- Per-User Settings ---
+  String _scopedSettingKey(String key) =>
+      _activeUserId > 0 ? 'u$_activeUserId:$key' : key;
+
   Future<String?> getAppSetting(String key) async {
+    final scopedKey = _scopedSettingKey(key);
     final row = await customSelect(
       'SELECT value FROM app_settings WHERE key = ? LIMIT 1',
-      variables: [Variable.withString(key)],
+      variables: [Variable.withString(scopedKey)],
     ).getSingleOrNull();
-    return row?.read<String>('value');
+    if (row != null) return row.read<String>('value');
+
+    // Legacy fallback ONLY for the first original user (`id == 1`)
+    if (_activeUserId == 1) {
+      final legacy = await customSelect(
+        'SELECT value FROM app_settings WHERE key = ? LIMIT 1',
+        variables: [Variable.withString(key)],
+      ).getSingleOrNull();
+      return legacy?.read<String>('value');
+    }
+    return null;
   }
 
   Future<Map<String, String>> getAllSettings() async {
-    final rows = await customSelect('SELECT key, value FROM app_settings').get();
+    if (_activeUserId > 0) {
+      final prefix = 'u$_activeUserId:';
+      final rows = await customSelect(
+        'SELECT key, value FROM app_settings WHERE key LIKE ?',
+        variables: [Variable.withString('$prefix%')],
+      ).get();
+      final result = <String, String>{};
+      if (_activeUserId == 1) {
+        final legacyRows = await customSelect(
+          'SELECT key, value FROM app_settings WHERE key NOT LIKE ?',
+          variables: [Variable.withString('u%:%')],
+        ).get();
+        for (final r in legacyRows) {
+          result[r.read<String>('key')] = r.read<String>('value');
+        }
+      }
+      for (final r in rows) {
+        final fullKey = r.read<String>('key');
+        result[fullKey.substring(prefix.length)] = r.read<String>('value');
+      }
+      return result;
+    }
+
+    final rows = await customSelect(
+      'SELECT key, value FROM app_settings WHERE key NOT LIKE ?',
+      variables: [Variable.withString('u%:%')],
+    ).get();
     return {
       for (final row in rows)
         row.read<String>('key'): row.read<String>('value'),
@@ -969,7 +1207,7 @@ class AppDatabase extends GeneratedDatabase {
 
   Future<void> saveAppSetting(String key, String value) => _writeAndNotify(
     'INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)',
-    [key, value],
+    [_scopedSettingKey(key), value],
     const ['app_settings'],
   );
 
@@ -983,47 +1221,63 @@ class AppDatabase extends GeneratedDatabase {
   }
 
   Future<void> createFolder(String name, {int? parentId}) => _writeAndNotify(
-    'INSERT INTO folders(name, parent_id, created_at) VALUES (?, ?, ?)',
-    [name.trim(), parentId, DateTime.now().millisecondsSinceEpoch],
+    'INSERT INTO folders(user_id, name, parent_id, created_at) VALUES (?, ?, ?, ?)',
+    [
+      _activeUserId,
+      name.trim(),
+      parentId,
+      DateTime.now().millisecondsSinceEpoch,
+    ],
     const ['folders'],
   );
 
   Future<void> renameFolder(int id, String name) => _writeAndNotify(
-    'UPDATE folders SET name = ? WHERE id = ?',
-    [name.trim(), id],
+    'UPDATE folders SET name = ? WHERE id = ? AND user_id = ?',
+    [name.trim(), id, _activeUserId],
     const ['folders'],
   );
 
   Future<void> deleteFolder(int id) async {
     await transaction(() async {
       await customStatement(
-        'UPDATE documents SET folder_id = NULL WHERE folder_id = ?',
-        [id],
+        'UPDATE documents SET folder_id = NULL WHERE folder_id = ? AND user_id = ?',
+        [id, _activeUserId],
       );
       await customStatement(
-        'UPDATE folders SET parent_id = NULL WHERE parent_id = ?',
-        [id],
+        'UPDATE folders SET parent_id = NULL WHERE parent_id = ? AND user_id = ?',
+        [id, _activeUserId],
       );
-      await customStatement('DELETE FROM folders WHERE id = ?', [id]);
+      await customStatement(
+        'DELETE FROM folders WHERE id = ? AND user_id = ?',
+        [id, _activeUserId],
+      );
     });
     _notifyTables(const ['folders', 'documents']);
   }
 
   Future<void> moveDocument(int documentId, int? folderId) => _writeAndNotify(
-    'UPDATE documents SET folder_id = ?, updated_at = ? WHERE id = ?',
-    [folderId, DateTime.now().millisecondsSinceEpoch, documentId],
+    'UPDATE documents SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+    [
+      folderId,
+      DateTime.now().millisecondsSinceEpoch,
+      documentId,
+      _activeUserId,
+    ],
     const ['documents'],
   );
 
-  Future<void> moveDocumentsBulk(Iterable<int> documentIds, int? folderId) async {
+  Future<void> moveDocumentsBulk(
+    Iterable<int> documentIds,
+    int? folderId,
+  ) async {
     final ids = documentIds.toList();
     if (ids.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     await transaction(() async {
       for (final id in ids) {
         await customStatement(
-          'UPDATE documents SET folder_id = ?, updated_at = ? WHERE id = ?',
-          [folderId, now, id],
+          'UPDATE documents SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+          [folderId, now, id, _activeUserId],
         );
       }
     });
@@ -1031,15 +1285,20 @@ class AppDatabase extends GeneratedDatabase {
   }
 
   Future<void> renameDocument(int id, String name) => _writeAndNotify(
-    'UPDATE documents SET name = ?, updated_at = ? WHERE id = ?',
-    [name.trim(), DateTime.now().millisecondsSinceEpoch, id],
+    'UPDATE documents SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+    [name.trim(), DateTime.now().millisecondsSinceEpoch, id, _activeUserId],
     const ['documents'],
   );
 
   Future<void> toggleDocumentFavourite(int id, bool isFavourite) =>
       _writeAndNotify(
-        'UPDATE documents SET is_favourite = ?, updated_at = ? WHERE id = ?',
-        [isFavourite ? 1 : 0, DateTime.now().millisecondsSinceEpoch, id],
+        'UPDATE documents SET is_favourite = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+        [
+          isFavourite ? 1 : 0,
+          DateTime.now().millisecondsSinceEpoch,
+          id,
+          _activeUserId,
+        ],
         const ['documents'],
       );
 
@@ -1058,8 +1317,9 @@ class AppDatabase extends GeneratedDatabase {
   }) async {
     final now = createdAtMs ?? DateTime.now().millisecondsSinceEpoch;
     final id = await customInsert(
-      'INSERT INTO documents(name, original_name, relative_path, mime_type, size_bytes, folder_id, is_scanned, category, source_uri, sha256_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO documents(user_id, name, original_name, relative_path, mime_type, size_bytes, folder_id, is_scanned, category, source_uri, sha256_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       variables: [
+        Variable.withInt(_activeUserId),
         Variable.withString(name),
         Variable.withString(originalName ?? name),
         Variable.withString(relativePath),
@@ -1093,8 +1353,9 @@ class AppDatabase extends GeneratedDatabase {
     required String category,
     required String encryptedNotes,
   }) => _writeAndNotify(
-    'INSERT INTO password_entries(title, username, email, encrypted_password, url, category, encrypted_notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO password_entries(user_id, title, username, email, encrypted_password, url, category, encrypted_notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
+      _activeUserId,
       title,
       username,
       email,
@@ -1113,7 +1374,10 @@ class AppDatabase extends GeneratedDatabase {
       await customStatement('DELETE FROM recent_files WHERE document_id = ?', [
         id,
       ]);
-      await customStatement('DELETE FROM documents WHERE id = ?', [id]);
+      await customStatement(
+        'DELETE FROM documents WHERE id = ? AND user_id = ?',
+        [id, _activeUserId],
+      );
     });
     _notifyTables(const ['documents', 'recent_files']);
   }
@@ -1123,18 +1387,22 @@ class AppDatabase extends GeneratedDatabase {
     if (list.isEmpty) return;
     await transaction(() async {
       for (final id in list) {
-        await customStatement('DELETE FROM recent_files WHERE document_id = ?', [
-          id,
-        ]);
-        await customStatement('DELETE FROM documents WHERE id = ?', [id]);
+        await customStatement(
+          'DELETE FROM recent_files WHERE document_id = ?',
+          [id],
+        );
+        await customStatement(
+          'DELETE FROM documents WHERE id = ? AND user_id = ?',
+          [id, _activeUserId],
+        );
       }
     });
     _notifyTables(const ['documents', 'recent_files']);
   }
 
   Future<void> deletePassword(int id) => _writeAndNotify(
-    'DELETE FROM password_entries WHERE id = ?',
-    [id],
+    'DELETE FROM password_entries WHERE id = ? AND user_id = ?',
+    [id, _activeUserId],
     const ['password_entries'],
   );
 
@@ -1148,7 +1416,7 @@ class AppDatabase extends GeneratedDatabase {
     required String category,
     required String encryptedNotes,
   }) => _writeAndNotify(
-    'UPDATE password_entries SET title = ?, username = ?, email = ?, encrypted_password = ?, url = ?, category = ?, encrypted_notes = ?, updated_at = ? WHERE id = ?',
+    'UPDATE password_entries SET title = ?, username = ?, email = ?, encrypted_password = ?, url = ?, category = ?, encrypted_notes = ?, updated_at = ? WHERE id = ? AND user_id = ?',
     [
       title,
       username,
@@ -1159,6 +1427,7 @@ class AppDatabase extends GeneratedDatabase {
       encryptedNotes,
       DateTime.now().millisecondsSinceEpoch,
       id,
+      _activeUserId,
     ],
     const ['password_entries'],
   );
@@ -1169,20 +1438,50 @@ class AppDatabase extends GeneratedDatabase {
     required String email,
     required String url,
   }) => _writeAndNotify(
-    'UPDATE password_entries SET username = ?, email = ?, url = ?, updated_at = ? WHERE id = ?',
-    [username, email, url, DateTime.now().millisecondsSinceEpoch, id],
+    'UPDATE password_entries SET username = ?, email = ?, url = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+    [
+      username,
+      email,
+      url,
+      DateTime.now().millisecondsSinceEpoch,
+      id,
+      _activeUserId,
+    ],
     const ['password_entries'],
   );
 
   Future<void> deleteAllForRestore() async {
     await transaction(() async {
-      await customStatement('DELETE FROM recent_files');
-      await customStatement('DELETE FROM document_tags');
-      await customStatement('DELETE FROM documents');
-      await customStatement('DELETE FROM password_entries');
-      await customStatement('DELETE FROM folders');
-      await customStatement('DELETE FROM categories');
-      await customStatement('DELETE FROM app_settings');
+      await customStatement(
+        'DELETE FROM recent_files WHERE document_id IN (SELECT id FROM documents WHERE user_id = ?)',
+        [_activeUserId],
+      );
+      await customStatement(
+        'DELETE FROM document_tags WHERE document_id IN (SELECT id FROM documents WHERE user_id = ?)',
+        [_activeUserId],
+      );
+      await customStatement('DELETE FROM documents WHERE user_id = ?', [
+        _activeUserId,
+      ]);
+      await customStatement('DELETE FROM password_entries WHERE user_id = ?', [
+        _activeUserId,
+      ]);
+      await customStatement('DELETE FROM folders WHERE user_id = ?', [
+        _activeUserId,
+      ]);
+      await customStatement('DELETE FROM categories WHERE user_id = ?', [
+        _activeUserId,
+      ]);
+      if (_activeUserId > 0) {
+        await customStatement('DELETE FROM app_settings WHERE key LIKE ?', [
+          'u$_activeUserId:%',
+        ]);
+      } else {
+        await customStatement(
+          'DELETE FROM app_settings WHERE key NOT LIKE ?',
+          ['u%:%'],
+        );
+      }
     });
     _notifyTables(const [
       'recent_files',

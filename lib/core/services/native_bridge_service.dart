@@ -172,7 +172,7 @@ class AppLockConfiguration {
       secretSalt: (json['secretSalt'] as String?) ?? '',
       biometricEnabled: json['biometricEnabled'] == true,
       relockImmediately: json['relockImmediately'] != false,
-      lockSelfOnResume: json['lockSelfOnResume'] == true,
+      lockSelfOnResume: json['lockSelfOnResume'] != false,
       lockedPackages: pkgs,
     );
   }
@@ -184,7 +184,7 @@ class AppLockConfiguration {
     secretSalt: '',
     biometricEnabled: false,
     relockImmediately: true,
-    lockSelfOnResume: false,
+    lockSelfOnResume: true,
     lockedPackages: <String>{},
   );
 }
@@ -231,11 +231,31 @@ class NativeBridgeService {
   /// and indexes them into SQLite without duplicating existing records.
   Future<int> scanAndSyncDeviceDocuments(AppDatabase db) async {
     try {
-      final raw = await _storageChannel
-          .invokeMethod<List<Object?>>('scanDeviceDocuments');
+      final raw = await _storageChannel.invokeMethod<List<Object?>>(
+        'scanDeviceDocuments',
+        {'userScope': db.userStorageScope},
+      );
       if (raw == null || raw.isEmpty) return 0;
       var added = 0;
       final docsDir = await getApplicationDocumentsDirectory();
+      final folderCache = <String, int>{};
+      for (final f in await db.watchFolders().first) {
+        if (f.parentId == null) {
+          folderCache[f.name.trim().toLowerCase()] = f.id;
+        }
+      }
+
+      Future<int?> resolveFolderId(String? folderName) async {
+        final clean = folderName?.trim() ?? '';
+        if (clean.isEmpty) return null;
+        final key = clean.toLowerCase();
+        final cached = folderCache[key];
+        if (cached != null) return cached;
+        final id = await db.ensureRootFolder(clean);
+        folderCache[key] = id;
+        return id;
+      }
+
       for (final item in raw.whereType<Map>()) {
         final map = Map<Object?, Object?>.from(item);
         final sourceUri = map['sourceUri'] as String?;
@@ -244,6 +264,7 @@ class NativeBridgeService {
         final relativePath = map['relativePath'] as String?;
         final mimeType = map['mimeType'] as String?;
         final category = map['category'] as String?;
+        final sourceFolder = map['sourceFolder'] as String?;
         final sizeBytes = map['sizeBytes'];
         final modifiedMs = map['modifiedMs'] as int?;
         if (originalName == null ||
@@ -267,9 +288,15 @@ class NativeBridgeService {
         final file = File(p.joinAll([docsDir.path, ...segments]));
         if (!await file.exists()) continue;
 
+        final targetFolderId = await resolveFolderId(sourceFolder);
+
         if (sourceUri != null && sourceUri.isNotEmpty) {
           final existingByUri = await db.findDocumentBySourceUri(sourceUri);
           if (existingByUri != null) {
+            if (existingByUri.folderId == null && targetFolderId != null) {
+              await db.moveDocument(existingByUri.id, targetFolderId);
+              added++;
+            }
             continue;
           }
         }
@@ -278,6 +305,10 @@ class NativeBridgeService {
           sizeBytes,
         );
         if (existingByName != null) {
+          if (existingByName.folderId == null && targetFolderId != null) {
+            await db.moveDocument(existingByName.id, targetFolderId);
+            added++;
+          }
           continue;
         }
 
@@ -288,6 +319,7 @@ class NativeBridgeService {
           mimeType: mimeType,
           sizeBytes: sizeBytes,
           category: category,
+          folderId: targetFolderId,
           sourceUri: sourceUri,
           createdAtMs: modifiedMs,
         );
@@ -361,11 +393,22 @@ class NativeBridgeService {
     var backupsBytes = 0;
     try {
       final docsDir = await getApplicationDocumentsDirectory();
-      final backupsDir = Directory(p.join(docsDir.path, 'backups'));
-      if (await backupsDir.exists()) {
-        await for (final entity in backupsDir.list(recursive: true)) {
+      final userBackupsDir = Directory(
+        p.join(docsDir.path, 'backups', db.userStorageScope),
+      );
+      if (await userBackupsDir.exists()) {
+        await for (final entity in userBackupsDir.list(recursive: true)) {
           if (entity is File) {
             backupsBytes += await entity.length();
+          }
+        }
+      } else if (db.activeUserId <= 1) {
+        final legacyDir = Directory(p.join(docsDir.path, 'backups'));
+        if (await legacyDir.exists()) {
+          await for (final entity in legacyDir.list()) {
+            if (entity is File) {
+              backupsBytes += await entity.length();
+            }
           }
         }
       }

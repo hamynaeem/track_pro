@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -9,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../core/backup/backup_service.dart';
 import '../../core/database/app_database.dart';
+import '../../core/notifications/notification_service.dart';
 import '../../core/providers.dart';
 import '../../core/services/native_file_import_service.dart';
 import '../../core/utils/formatters.dart';
@@ -50,8 +52,8 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     required String title,
     required bool confirm,
   }) async {
-    final passCtrl = TextEditingController();
-    final confirmCtrl = TextEditingController();
+    var passVal = '';
+    var confirmVal = '';
     String? err;
     final chosen = await showDialog<String>(
       context: context,
@@ -68,23 +70,23 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                     : 'Enter the password used when this backup was created.',
               ),
               const SizedBox(height: 12),
-              TextField(
-                controller: passCtrl,
+              TextFormField(
                 obscureText: true,
                 decoration: const InputDecoration(
                   labelText: 'Backup password',
                   border: OutlineInputBorder(),
                 ),
+                onChanged: (v) => passVal = v,
               ),
               if (confirm) ...[
                 const SizedBox(height: 10),
-                TextField(
-                  controller: confirmCtrl,
+                TextFormField(
                   obscureText: true,
                   decoration: const InputDecoration(
                     labelText: 'Confirm password',
                     border: OutlineInputBorder(),
                   ),
+                  onChanged: (v) => confirmVal = v,
                 ),
               ],
               if (err != null) ...[
@@ -103,17 +105,17 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
             ),
             FilledButton(
               onPressed: () {
-                if (passCtrl.text.length < 8 && confirm) {
+                if (passVal.length < 8 && confirm) {
                   setDialogState(
                     () => err = 'Use at least 8 characters for backup password',
                   );
                   return;
                 }
-                if (confirm && passCtrl.text != confirmCtrl.text) {
+                if (confirm && passVal != confirmVal) {
                   setDialogState(() => err = 'Passwords do not match');
                   return;
                 }
-                Navigator.pop(ctx, passCtrl.text);
+                Navigator.pop(ctx, passVal);
               },
               child: const Text('Continue'),
             ),
@@ -121,8 +123,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         ),
       ),
     );
-    passCtrl.dispose();
-    confirmCtrl.dispose();
     return chosen;
   }
 
@@ -141,11 +141,19 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     if (_busy) return;
     await _ensureVaultUnlocked();
     final isSubset = _selectedDocIds.length < allDocs.length;
+    final targetCount = isSubset ? _selectedDocIds.length : allDocs.length;
+    final notifications = ref.read(notificationServiceProvider);
+    var lastNotifiedPct = 0;
     setState(() {
       _busy = true;
       _progress = 0.02;
       _stage = 'Starting local backup...';
     });
+    unawaited(
+      notifications.notifyBackupStarted(
+        description: 'Encrypting $targetCount file(s) and vault settings...',
+      ),
+    );
     try {
       final record = await ref
           .read(backupServiceProvider)
@@ -160,9 +168,26 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                   _stage = stage;
                 });
               }
+              final pct = (p * 100).round().clamp(1, 99);
+              if (pct - lastNotifiedPct >= 15) {
+                lastNotifiedPct = pct;
+                unawaited(
+                  notifications.notifyBackupProgress(
+                    percent: pct,
+                    stage: stage,
+                  ),
+                );
+              }
             },
           );
       ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
+      unawaited(
+        notifications.notifyBackupCompleted(
+          fileName: record.fileName,
+          description:
+              '${record.itemCount} file(s) • ${formatBytes(record.sizeBytes)}',
+        ),
+      );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -173,6 +198,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         );
       }
     } catch (e) {
+      unawaited(notifications.notifyBackupFailed(error: '$e'));
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -192,11 +218,20 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     );
     if (password == null) return;
     final isSubset = _selectedDocIds.length < allDocs.length;
+    final targetCount = isSubset ? _selectedDocIds.length : allDocs.length;
+    final notifications = ref.read(notificationServiceProvider);
+    var lastNotifiedPct = 0;
     setState(() {
       _busy = true;
       _progress = 0.05;
       _stage = 'Building encrypted archive...';
     });
+    unawaited(
+      notifications.notifyBackupStarted(
+        description:
+            'Building encrypted .pvault archive ($targetCount file(s))...',
+      ),
+    );
     try {
       final service = ref.read(backupServiceProvider);
       final bytes = await service.createArchive(
@@ -208,6 +243,13 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
               _progress = p;
               _stage = stage;
             });
+          }
+          final pct = (p * 100).round().clamp(1, 99);
+          if (pct - lastNotifiedPct >= 15) {
+            lastNotifiedPct = pct;
+            unawaited(
+              notifications.notifyBackupProgress(percent: pct, stage: stage),
+            );
           }
         },
       );
@@ -234,6 +276,13 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
               itemCount: preview.documents,
               successful: true,
             );
+        unawaited(
+          notifications.notifyBackupCompleted(
+            fileName: fileName,
+            description:
+                'Exported & verified (${preview.documents} file(s), ${formatBytes(bytes.length)})',
+          ),
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -243,8 +292,11 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
             ),
           );
         }
+      } else {
+        unawaited(notifications.cancel(NotificationService.backupProgressId));
       }
     } catch (e) {
+      unawaited(notifications.notifyBackupFailed(error: '$e'));
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -304,11 +356,17 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     }
 
     BackupPreview preview;
+    final notifications = ref.read(notificationServiceProvider);
     try {
       preview = await ref
           .read(backupServiceProvider)
           .previewArchive(bytes, password);
     } catch (e) {
+      unawaited(
+        notifications.notifyRestoreFailed(
+          error: 'Backup verification failed ($sourceLabel): $e',
+        ),
+      );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Backup verification failed: $e')),
@@ -480,19 +538,25 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
           );
       ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
       ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
+      final details = <String>[
+        '${summary.restoredFiles} restored',
+        if (summary.renamedDuplicates > 0)
+          '${summary.renamedDuplicates} renamed to avoid collision',
+        if (summary.skippedExactDuplicates > 0)
+          '${summary.skippedExactDuplicates} identical duplicate(s) skipped',
+      ].join(', ');
+      unawaited(
+        notifications.notifyRestoreCompleted(
+          description: '$sourceLabel • $details',
+        ),
+      );
       if (mounted) {
-        final details = <String>[
-          '${summary.restoredFiles} restored',
-          if (summary.renamedDuplicates > 0)
-            '${summary.renamedDuplicates} renamed to avoid collision',
-          if (summary.skippedExactDuplicates > 0)
-            '${summary.skippedExactDuplicates} identical duplicate(s) skipped',
-        ].join(', ');
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Restore successful ($details)')),
         );
       }
     } catch (e) {
+      unawaited(notifications.notifyRestoreFailed(error: '$e'));
       if (mounted) {
         ScaffoldMessenger.of(
           context,

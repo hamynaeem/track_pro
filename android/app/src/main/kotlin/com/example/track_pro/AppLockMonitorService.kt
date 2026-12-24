@@ -67,7 +67,7 @@ class AppLockMonitorService : Service() {
             } catch (_: Exception) {
             } finally {
                 if (isRunning) {
-                    handler.postDelayed(this, 350L)
+                    handler.postDelayed(this, 180L)
                 }
             }
         }

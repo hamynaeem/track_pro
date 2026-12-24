@@ -78,9 +78,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   Future<void> _changePasswordDialog(UserRow user) async {
-    final currentCtrl = TextEditingController();
-    final newCtrl = TextEditingController();
-    final confirmCtrl = TextEditingController();
+    var currentVal = '';
+    var newVal = '';
+    var confirmVal = '';
     final dialogFormKey = GlobalKey<FormState>();
 
     final saved = await showDialog<bool>(
@@ -94,30 +94,30 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               TextFormField(
-                controller: currentCtrl,
                 obscureText: true,
                 decoration: const InputDecoration(
                   labelText: 'Current password',
                 ),
+                onChanged: (v) => currentVal = v,
                 validator: (v) =>
                     (v == null || v.isEmpty) ? 'Required' : null,
               ),
               const SizedBox(height: 10),
               TextFormField(
-                controller: newCtrl,
                 obscureText: true,
                 decoration: const InputDecoration(labelText: 'New password'),
+                onChanged: (v) => newVal = v,
                 validator: AuthService.validatePassword,
               ),
               const SizedBox(height: 10),
               TextFormField(
-                controller: confirmCtrl,
                 obscureText: true,
                 decoration: const InputDecoration(
                   labelText: 'Confirm new password',
                 ),
+                onChanged: (v) => confirmVal = v,
                 validator: (v) =>
-                    v != newCtrl.text ? 'Passwords do not match' : null,
+                    v != newVal ? 'Passwords do not match' : null,
               ),
             ],
           ),
@@ -133,9 +133,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               try {
                 await ref.read(authServiceProvider).changePassword(
                       userId: user.id,
-                      currentPassword: currentCtrl.text,
-                      newPassword: newCtrl.text,
-                      confirmPassword: confirmCtrl.text,
+                      currentPassword: currentVal,
+                      newPassword: newVal,
+                      confirmPassword: confirmVal,
                     );
                 if (dialogContext.mounted) {
                   Navigator.pop(dialogContext, true);
@@ -153,9 +153,6 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ],
       ),
     );
-    currentCtrl.dispose();
-    newCtrl.dispose();
-    confirmCtrl.dispose();
     if (saved == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Password changed successfully')),
@@ -185,8 +182,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     );
     if (confirmed != true) return;
     await ref.read(authServiceProvider).logout();
-    ref.read(currentUserProvider.notifier).state = null;
-    if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+    if (mounted) {
+      await activateUserWorkspace(ref, null);
+      if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+    }
   }
 
   @override

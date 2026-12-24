@@ -1,6 +1,5 @@
 import 'dart:ui' show ImageFilter;
 
-import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,6 +12,7 @@ import '../../core/widgets/document_thumbnail.dart';
 import '../../core/widgets/liquid_glass.dart';
 import '../backup/backup_screen.dart';
 import '../scanner/scanner_screen.dart';
+import '../upload/upload_center_screen.dart';
 import '../viewer/document_viewer_screen.dart';
 
 enum DocumentSortOption {
@@ -104,36 +104,71 @@ Future<void> triggerAutoBackupIfEnabled(WidgetRef ref) async {
   if (!ref.read(autoBackupEnabledProvider)) return;
   final security = ref.read(vaultSecurityProvider);
   if (!security.isUnlocked) return;
+  final notifications = ref.read(notificationServiceProvider);
   try {
-    await ref.read(backupServiceProvider).createAndSaveLocalBackup(
-          isAutomatic: true,
-        );
+    await notifications.notifyBackupStarted(
+      description: 'Running automatic encrypted vault backup...',
+    );
+    final record = await ref
+        .read(backupServiceProvider)
+        .createAndSaveLocalBackup(isAutomatic: true);
     ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
-  } catch (_) {}
+    await notifications.notifyBackupCompleted(
+      fileName: record.fileName,
+      description:
+          'Automatic backup saved (${record.itemCount} file(s), ${formatBytes(record.sizeBytes)})',
+    );
+  } catch (e) {
+    await notifications.notifyBackupFailed(error: 'Automatic backup failed: $e');
+  }
 }
 
-Future<void> showCreateFolderDialog(BuildContext context, WidgetRef ref) async {
+Future<void> showCreateFolderDialog(
+  BuildContext context,
+  WidgetRef ref, {
+  int? initialParentId,
+}) async {
   final db = ref.read(databaseProvider);
   final folders = await db.watchFolders().first;
   if (!context.mounted) return;
-  final controller = TextEditingController();
-  int? parentId;
+  var typedName = '';
+  int? parentId = folders.any((f) => f.id == initialParentId)
+      ? initialParentId
+      : null;
+  String? errorText;
 
-  final created = await showDialog<bool>(
+  final submittedName = await showDialog<String>(
     context: context,
     builder: (dialogContext) => StatefulBuilder(
       builder: (_, setDialogState) => AlertDialog(
+        scrollable: true,
         title: const Text('Create Folder'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(
-              controller: controller,
+            TextFormField(
               autofocus: true,
-              decoration: const InputDecoration(
+              textInputAction: TextInputAction.done,
+              decoration: InputDecoration(
                 labelText: 'Folder name',
-                border: OutlineInputBorder(),
+                hintText: 'e.g. Work, Certificates, Photos',
+                errorText: errorText,
+                border: const OutlineInputBorder(),
               ),
+              onChanged: (val) {
+                typedName = val;
+                if (errorText != null) {
+                  setDialogState(() => errorText = null);
+                }
+              },
+              onFieldSubmitted: (val) {
+                final trimmed = val.trim();
+                if (trimmed.isEmpty) {
+                  setDialogState(() => errorText = 'Please enter a folder name');
+                  return;
+                }
+                Navigator.pop(dialogContext, trimmed);
+              },
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<int?>(
@@ -157,33 +192,28 @@ Future<void> showCreateFolderDialog(BuildContext context, WidgetRef ref) async {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
+            onPressed: () {
+              final trimmed = typedName.trim();
+              if (trimmed.isEmpty) {
+                setDialogState(() => errorText = 'Please enter a folder name');
+                return;
+              }
+              Navigator.pop(dialogContext, trimmed);
+            },
             child: const Text('Create'),
           ),
         ],
       ),
     ),
   );
-  final name = controller.text.trim();
-  controller.dispose();
-  if (created != true || name.isEmpty) return;
+  final name = (submittedName ?? '').trim();
+  if (name.isEmpty) return;
 
-  final dup = await db
-      .customSelect(
-        'SELECT COUNT(*) AS c FROM folders WHERE parent_id IS ? AND lower(name) = lower(?)',
-        variables: [
-          parentId == null
-              ? const Variable<int>(null)
-              : Variable.withInt(parentId!),
-          Variable.withString(name),
-        ],
-      )
-      .getSingle();
-  if (dup.read<int>('c') > 0) {
+  if (await db.folderExistsInParent(name, parentId: parentId)) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('A folder with that name already exists')),
@@ -193,19 +223,94 @@ Future<void> showCreateFolderDialog(BuildContext context, WidgetRef ref) async {
   }
   await db.createFolder(name, parentId: parentId);
   ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
+  if (context.mounted) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('Folder "$name" created')));
+  }
+}
+
+Future<void> showRenameFolderDialog(
+  BuildContext context,
+  WidgetRef ref,
+  FolderRow folder,
+) async {
+  var typedName = folder.name;
+  String? errorText;
+  final newName = await showDialog<String>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (_, setDialogState) => AlertDialog(
+        scrollable: true,
+        title: const Text('Rename Folder'),
+        content: TextFormField(
+          initialValue: folder.name,
+          autofocus: true,
+          decoration: InputDecoration(
+            labelText: 'Folder name',
+            errorText: errorText,
+            border: const OutlineInputBorder(),
+          ),
+          onChanged: (v) {
+            typedName = v;
+            if (errorText != null) {
+              setDialogState(() => errorText = null);
+            }
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final trimmed = typedName.trim();
+              if (trimmed.isEmpty) {
+                setDialogState(() => errorText = 'Please enter a folder name');
+                return;
+              }
+              Navigator.pop(dialogContext, trimmed);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (newName == null || newName.trim().isEmpty) return;
+  final db = ref.read(databaseProvider);
+  if (await db.folderExistsInParent(
+    newName,
+    parentId: folder.parentId,
+    excludeId: folder.id,
+  )) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('A folder with that name already exists')),
+      );
+    }
+    return;
+  }
+  await db.renameFolder(folder.id, newName);
+  ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
 }
 
 class DocumentsBrowserView extends ConsumerStatefulWidget {
   const DocumentsBrowserView({
     super.key,
     required this.imagesOnly,
+    this.includeAllFileTypes = false,
     this.showBackAppBar = false,
     this.initialFolderId,
+    this.customTitle,
   });
 
   final bool imagesOnly;
+  final bool includeAllFileTypes;
   final bool showBackAppBar;
   final int? initialFolderId;
+  final String? customTitle;
 
   @override
   ConsumerState<DocumentsBrowserView> createState() =>
@@ -235,7 +340,18 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
     super.dispose();
   }
 
-  List<String> get _filterChips => widget.imagesOnly
+  List<String> get _filterChips => widget.includeAllFileTypes
+      ? const [
+          'All',
+          'PDF',
+          'Image',
+          'DOC/DOCX',
+          'TXT',
+          'Spreadsheet',
+          'Presentation',
+          'Other',
+        ]
+      : widget.imagesOnly
       ? const ['All', 'JPEG', 'PNG', 'WEBP', 'Scanned']
       : const [
           'All',
@@ -248,8 +364,10 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
         ];
 
   bool _matchesFilter(DocumentRow doc) {
-    if (widget.imagesOnly && !doc.isImage) return false;
-    if (!widget.imagesOnly && doc.isImage) return false;
+    if (!widget.includeAllFileTypes) {
+      if (widget.imagesOnly && !doc.isImage) return false;
+      if (!widget.imagesOnly && doc.isImage) return false;
+    }
     if (_folderId != null && doc.folderId != _folderId) return false;
     if (_search.isNotEmpty &&
         !doc.name.toLowerCase().contains(_search) &&
@@ -258,7 +376,8 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
     }
     if (_typeFilter == 'All') return true;
     final fmt = doc.formatLabel;
-    if (widget.imagesOnly) {
+    if (_typeFilter == 'Image') return doc.isImage;
+    if (widget.imagesOnly && !widget.includeAllFileTypes) {
       if (_typeFilter == 'JPEG') return fmt == 'JPG' || fmt == 'JPEG';
       if (_typeFilter == 'PNG') return fmt == 'PNG';
       if (_typeFilter == 'WEBP') return fmt == 'WEBP';
@@ -458,18 +577,20 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
   }
 
   Future<void> _renameSingleDialog(DocumentRow doc) async {
-    final controller = TextEditingController(text: doc.name);
+    var typedName = doc.name;
     final newName = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
+        scrollable: true,
         title: const Text('Rename'),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: doc.name,
           autofocus: true,
           decoration: const InputDecoration(
             labelText: 'File name',
             border: OutlineInputBorder(),
           ),
+          onChanged: (v) => typedName = v,
         ),
         actions: [
           TextButton(
@@ -477,13 +598,12 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            onPressed: () => Navigator.pop(ctx, typedName.trim()),
             child: const Text('Save'),
           ),
         ],
       ),
     );
-    controller.dispose();
     if (newName == null || newName.isEmpty) return;
     await ref.read(databaseProvider).renameDocument(doc.id, newName);
     ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
@@ -548,7 +668,11 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
     ref.watch(vaultRevisionProvider);
     final db = ref.watch(databaseProvider);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final title = widget.imagesOnly ? 'Images' : 'Documents';
+    final title =
+        widget.customTitle ??
+        (widget.includeAllFileTypes
+            ? 'Folder Files'
+            : (widget.imagesOnly ? 'Images' : 'Documents'));
 
     final content = DecoratedBox(
       decoration: BoxDecoration(
@@ -621,7 +745,7 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
                     ],
                   ),
                 ),
-                _buildFolderFilterRow(db),
+                _buildFolderFilterRow(db, allDocs),
                 SizedBox(
                   height: 42,
                   child: ListView(
@@ -712,8 +836,22 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
           IconButton(
             visualDensity: VisualDensity.compact,
             tooltip: 'Create folder',
-            onPressed: () => showCreateFolderDialog(context, ref),
+            onPressed: () => showCreateFolderDialog(
+              context,
+              ref,
+              initialParentId: _folderId,
+            ),
             icon: const Icon(Icons.create_new_folder_outlined),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: 'Upload manager',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const UploadCenterScreen(),
+              ),
+            ),
+            icon: const Icon(Icons.cloud_sync_outlined),
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
@@ -875,51 +1013,246 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
     );
   }
 
-  Widget _buildFolderFilterRow(AppDatabase db) {
+  IconData _iconForFolderName(String name) {
+    final lower = name.toLowerCase();
+    if (lower.contains('camera')) return Icons.camera_alt_rounded;
+    if (lower.contains('screenshot')) return Icons.screenshot_rounded;
+    if (lower.contains('whatsapp')) return Icons.chat_bubble_rounded;
+    if (lower.contains('download')) return Icons.download_for_offline_rounded;
+    if (lower.contains('pdf')) return Icons.picture_as_pdf_rounded;
+    if (lower.contains('telegram')) return Icons.send_rounded;
+    if (lower.contains('instagram') || lower.contains('photo') || lower.contains('picture')) {
+      return Icons.photo_album_rounded;
+    }
+    return Icons.folder_rounded;
+  }
+
+  Color? _accentForFolderName(String name, ColorScheme scheme) {
+    final lower = name.toLowerCase();
+    if (lower.contains('whatsapp')) return const Color(0xFF25D366);
+    if (lower.contains('camera')) return const Color(0xFF3B82F6);
+    if (lower.contains('screenshot')) return const Color(0xFF8B5CF6);
+    if (lower.contains('download')) return const Color(0xFF0EA5E9);
+    if (lower.contains('pdf')) return const Color(0xFFEF4444);
+    return scheme.primary;
+  }
+
+  Widget _buildFolderFilterRow(AppDatabase db, List<DocumentRow> allDocs) {
     return StreamBuilder<List<FolderRow>>(
       stream: db.watchFolders(),
-      builder: (_, snapshot) {
+      builder: (context, snapshot) {
         final folders = snapshot.data ?? const <FolderRow>[];
         if (folders.isEmpty) return const SizedBox.shrink();
-        return SizedBox(
-          height: 42,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilterChip(
-                  avatar: const Icon(Icons.folder_open_rounded, size: 16),
-                  label: const Text('All folders'),
-                  selected: _folderId == null,
-                  onSelected: (_) => setState(() => _folderId = null),
+
+        // Count total docs and tab-relevant docs per folder
+        final totalByFolder = <int, int>{};
+        final tabRelevantByFolder = <int, int>{};
+        final hasSubfolderSet = <int>{};
+        for (final f in folders) {
+          if (f.parentId != null) hasSubfolderSet.add(f.parentId!);
+        }
+        for (final doc in allDocs) {
+          final fId = doc.folderId;
+          if (fId == null) continue;
+          totalByFolder[fId] = (totalByFolder[fId] ?? 0) + 1;
+          final relevant = widget.includeAllFileTypes ||
+              (widget.imagesOnly ? doc.isImage : !doc.isImage);
+          if (relevant) {
+            tabRelevantByFolder[fId] = (tabRelevantByFolder[fId] ?? 0) + 1;
+          }
+        }
+
+        final activeFolder = _folderId == null
+            ? null
+            : folders.where((f) => f.id == _folderId).firstOrNull;
+        final childFolders = folders.where((f) {
+          if (f.parentId != _folderId) return false;
+          if (widget.includeAllFileTypes) return true;
+          final total = totalByFolder[f.id] ?? 0;
+          final relevant = tabRelevantByFolder[f.id] ?? 0;
+          // Show folder if it contains matching items for this tab, has subfolders, or is newly created (empty)
+          return relevant > 0 || total == 0 || hasSubfolderSet.contains(f.id);
+        }).toList();
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (activeFolder != null)
+              Container(
+                margin: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: Theme.of(
+                    context,
+                  ).colorScheme.primaryContainer.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  children: [
+                    if (!widget.showBackAppBar)
+                      InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () =>
+                            setState(() => _folderId = activeFolder.parentId),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(Icons.arrow_back_rounded, size: 18),
+                        ),
+                      ),
+                    if (!widget.showBackAppBar) const SizedBox(width: 6),
+                    Icon(
+                      _iconForFolderName(activeFolder.name),
+                      size: 18,
+                      color: _accentForFolderName(
+                        activeFolder.name,
+                        Theme.of(context).colorScheme,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        activeFolder.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => importFilesWithDialog(
+                        context,
+                        ref,
+                        folderId: activeFolder.id,
+                      ),
+                      icon: const Icon(Icons.add_rounded, size: 16),
+                      label: const Text('Add Files'),
+                    ),
+                    if (!widget.showBackAppBar)
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Show all files',
+                        onPressed: () => setState(() => _folderId = null),
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                      ),
+                  ],
                 ),
               ),
-              ...folders.map(
-                (f) => Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: FilterChip(
-                    label: Text(f.name),
-                    selected: _folderId == f.id,
-                    onSelected: (_) => setState(() => _folderId = f.id),
-                  ),
+            if (childFolders.isNotEmpty)
+              SizedBox(
+                height: 54,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                  itemCount: childFolders.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 8),
+                  itemBuilder: (ctx, i) {
+                    final f = childFolders[i];
+                    final scheme = Theme.of(ctx).colorScheme;
+                    final accent = _accentForFolderName(f.name, scheme);
+                    final count = widget.includeAllFileTypes
+                        ? (totalByFolder[f.id] ?? 0)
+                        : (tabRelevantByFolder[f.id] ?? 0);
+                    return Material(
+                      color: scheme.surfaceContainerHighest.withValues(
+                        alpha: 0.72,
+                      ),
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () {
+                          if (widget.showBackAppBar) {
+                            Navigator.of(ctx).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) => DocumentsBrowserView(
+                                  imagesOnly: false,
+                                  includeAllFileTypes: true,
+                                  showBackAppBar: true,
+                                  initialFolderId: f.id,
+                                  customTitle: f.name,
+                                ),
+                              ),
+                            );
+                          } else {
+                            setState(() => _folderId = f.id);
+                          }
+                        },
+                        onLongPress: () => showRenameFolderDialog(ctx, ref, f),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _iconForFolderName(f.name),
+                                size: 20,
+                                color: accent,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                f.name,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              if (count > 0) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: (accent ?? scheme.primary)
+                                        .withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '$count',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.chevron_right_rounded,
+                                size: 16,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
-            ],
-          ),
+          ],
         );
       },
     );
   }
 
   Widget _buildEmptyState(BuildContext context, String title) {
+    final inFolder = _folderId != null;
     return ListView(
       padding: const EdgeInsets.all(32),
       children: [
         const SizedBox(height: 48),
         Icon(
-          widget.imagesOnly
+          inFolder
+              ? Icons.folder_open_rounded
+              : widget.imagesOnly
               ? Icons.photo_library_outlined
               : Icons.folder_copy_outlined,
           size: 64,
@@ -927,7 +1260,7 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
         ),
         const SizedBox(height: 16),
         Text(
-          'No ${title.toLowerCase()} found',
+          inFolder ? 'This folder is empty' : 'No ${title.toLowerCase()} found',
           textAlign: TextAlign.center,
           style: Theme.of(
             context,
@@ -935,7 +1268,9 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
         ),
         const SizedBox(height: 8),
         Text(
-          'Scan device storage automatically or import files from your phone.',
+          inFolder
+              ? 'Import files into this folder, create a subfolder, or move existing files here.'
+              : 'Scan device storage automatically or import files from your phone.',
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.bodyMedium,
         ),
@@ -945,17 +1280,28 @@ class _DocumentsBrowserViewState extends ConsumerState<DocumentsBrowserView> {
           spacing: 12,
           runSpacing: 10,
           children: [
-            FilledButton.icon(
-              onPressed: _scanningDevice ? null : _scanDeviceStorage,
-              icon: const Icon(Icons.radar_rounded),
-              label: const Text('Scan Device'),
-            ),
-            OutlinedButton.icon(
+            if (!inFolder)
+              FilledButton.icon(
+                onPressed: _scanningDevice ? null : _scanDeviceStorage,
+                icon: const Icon(Icons.radar_rounded),
+                label: const Text('Scan Device'),
+              ),
+            FilledButton.tonalIcon(
               onPressed: () =>
                   importFilesWithDialog(context, ref, folderId: _folderId),
               icon: const Icon(Icons.upload_file_rounded),
-              label: const Text('Import Files'),
+              label: Text(inFolder ? 'Import into Folder' : 'Import Files'),
             ),
+            if (inFolder)
+              OutlinedButton.icon(
+                onPressed: () => showCreateFolderDialog(
+                  context,
+                  ref,
+                  initialParentId: _folderId,
+                ),
+                icon: const Icon(Icons.create_new_folder_outlined),
+                label: const Text('New Subfolder'),
+              ),
           ],
         ),
       ],

@@ -89,7 +89,7 @@ final cloudUploadEnabledProvider = StateProvider<bool>((ref) => false);
 final themeModeProvider = StateProvider<ThemeModeSetting>(
   (ref) => ThemeModeSetting.system,
 );
-final autoLockMinutesProvider = StateProvider<int>((ref) => 1);
+final autoLockMinutesProvider = StateProvider<int>((ref) => 0);
 final biometricUnlockProvider = StateProvider<bool>((ref) => false);
 final autoBackupEnabledProvider = StateProvider<bool>((ref) => false);
 final vaultRevisionProvider = StateProvider<int>((ref) => 0);
@@ -107,4 +107,82 @@ Future<void> persistAppLockConfig(
       .read(databaseProvider)
       .saveAppSetting('applock_config_v1', jsonEncode(config.toJson()));
   await ref.read(nativeBridgeProvider).syncAppLockToNative(config);
+}
+
+/// Switches the active database & storage user workspace and loads (or resets)
+/// all per-user preferences so every user account has strictly isolated data.
+Future<void> activateUserWorkspace(
+  WidgetRef ref,
+  UserRow? user, {
+  bool isNewSignup = false,
+}) async {
+  final db = ref.read(databaseProvider);
+  if (user == null) {
+    db.setActiveUser(null);
+    ref.read(appLockedProvider.notifier).state = false;
+    ref.read(autoBackupEnabledProvider.notifier).state = false;
+    ref.read(cloudUploadEnabledProvider.notifier).state = false;
+    ref.read(biometricUnlockProvider.notifier).state = false;
+    ref.read(appLockConfigProvider.notifier).state = AppLockConfiguration.empty;
+    ref.read(currentUserProvider.notifier).state = null;
+    ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
+    ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
+    return;
+  }
+
+  db.setActiveUser(user.id);
+  if (isNewSignup) {
+    ref.read(themeModeProvider.notifier).state = ThemeModeSetting.system;
+    ref.read(autoLockMinutesProvider.notifier).state = 0;
+    ref.read(biometricUnlockProvider.notifier).state = false;
+    ref.read(autoBackupEnabledProvider.notifier).state = false;
+    ref.read(cloudUploadEnabledProvider.notifier).state = false;
+    ref.read(appLockConfigProvider.notifier).state = AppLockConfiguration.empty;
+    ref.read(appLockedProvider.notifier).state = false;
+  } else {
+    Map<String, String> settings = const {};
+    try {
+      settings = await db.getAllSettings();
+    } catch (_) {
+      settings = const {};
+    }
+    final themeVal = settings['theme'];
+    ref.read(themeModeProvider.notifier).state = themeVal == null
+        ? ThemeModeSetting.system
+        : ThemeModeSetting.values.firstWhere(
+            (s) => s.name == themeVal,
+            orElse: () => ThemeModeSetting.system,
+          );
+    final lockMins = int.tryParse(settings['autoLockMinutes'] ?? '');
+    ref.read(autoLockMinutesProvider.notifier).state =
+        (lockMins != null && lockMins >= 0) ? lockMins : 0;
+    ref.read(biometricUnlockProvider.notifier).state =
+        settings['biometricUnlock'] == 'true';
+    ref.read(autoBackupEnabledProvider.notifier).state =
+        settings['autoBackupEnabled'] == 'true';
+    ref.read(cloudUploadEnabledProvider.notifier).state =
+        settings['cloudUploadEnabled'] == 'true';
+
+    final rawAppLock = settings['applock_config_v1'];
+    if (rawAppLock != null && rawAppLock.isNotEmpty) {
+      try {
+        final cfg = AppLockConfiguration.fromJson(
+          jsonDecode(rawAppLock) as Map<String, dynamic>,
+        );
+        ref.read(appLockConfigProvider.notifier).state = cfg;
+        await ref.read(nativeBridgeProvider).syncAppLockToNative(cfg);
+      } catch (_) {
+        ref.read(appLockConfigProvider.notifier).state =
+            AppLockConfiguration.empty;
+      }
+    } else {
+      ref.read(appLockConfigProvider.notifier).state =
+          AppLockConfiguration.empty;
+    }
+    ref.read(appLockedProvider.notifier).state = false;
+  }
+
+  ref.read(currentUserProvider.notifier).state = user;
+  ref.read(vaultRevisionProvider.notifier).update((v) => v + 1);
+  ref.read(storageRefreshRevisionProvider.notifier).update((v) => v + 1);
 }

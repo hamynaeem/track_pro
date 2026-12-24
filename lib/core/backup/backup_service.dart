@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:drift/drift.dart' show Variable;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -106,7 +107,9 @@ class BackupService {
 
   Future<Directory> getLocalBackupsDirectory() async {
     final docsDir = await getApplicationDocumentsDirectory();
-    final dir = Directory(p.join(docsDir.path, 'backups'));
+    final dir = Directory(
+      p.join(docsDir.path, 'backups', db.userStorageScope),
+    );
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
@@ -147,14 +150,20 @@ class BackupService {
               .where((doc) => selectedDocumentIds.contains(doc.id))
               .toList();
     final passwordRows = await db.watchPasswords().first;
-    final settingRows = await db
-        .customSelect('SELECT key, value FROM app_settings')
-        .get();
+    final settingMap = await db.getAllSettings();
     final categoryRows = await db
-        .customSelect('SELECT id, name, type FROM categories')
+        .customSelect(
+          'SELECT id, name, type FROM categories WHERE user_id = ?',
+          variables: [Variable.withInt(db.activeUserId)],
+        )
         .get();
     final tagRows = await db
-        .customSelect('SELECT id, document_id, tag FROM document_tags')
+        .customSelect(
+          'SELECT dt.id, dt.document_id, dt.tag FROM document_tags dt '
+          'INNER JOIN documents d ON d.id = dt.document_id '
+          'WHERE d.user_id = ?',
+          variables: [Variable.withInt(db.activeUserId)],
+        )
         .get();
 
     final files = <String, String>{};
@@ -222,13 +231,8 @@ class BackupService {
           )
           .toList(),
       'passwords': passwordRows.map((r) => r.toJson()).toList(),
-      'settings': settingRows
-          .map(
-            (r) => {
-              'key': r.read<String>('key'),
-              'value': r.read<String>('value'),
-            },
-          )
+      'settings': settingMap.entries
+          .map((e) => {'key': e.key, 'value': e.value})
           .toList(),
       'categories': categoryRows
           .map(
@@ -398,36 +402,51 @@ class BackupService {
         (data['fileHashes'] as Map<String, dynamic>?) ??
         const <String, dynamic>{};
 
+    final scope = db.userStorageScope;
     final stagingRoot = Directory(
       p.join(
         dirs.path,
-        '.pvault_restore_${DateTime.now().microsecondsSinceEpoch}',
+        '.pvault_restore_${scope}_${DateTime.now().microsecondsSinceEpoch}',
       ),
     );
-    final stagedVault = Directory(p.join(stagingRoot.path, 'vault_files'));
-    final currentVault = Directory(p.join(dirs.path, 'vault_files'));
-    final oldVault = Directory(
+    final stagedUserVault = Directory(
+      p.join(stagingRoot.path, 'vault_files', scope),
+    );
+    final currentUserVault = Directory(
+      p.join(dirs.path, 'vault_files', scope),
+    );
+    final oldUserVault = Directory(
       p.join(
         dirs.path,
-        '.pvault_previous_${DateTime.now().microsecondsSinceEpoch}',
+        '.pvault_previous_${scope}_${DateTime.now().microsecondsSinceEpoch}',
       ),
     );
     var oldMoved = false;
     var stagedMoved = false;
     var databaseCommitted = false;
     var keyChanged = false;
+    final remappedRelPaths = <int, String>{};
     try {
-      await stagedVault.create(recursive: true);
-      final entries = files.entries.toList();
-      for (var i = 0; i < entries.length; i++) {
-        final entry = entries[i];
+      await stagedUserVault.create(recursive: true);
+      for (var i = 0; i < documents.length; i++) {
+        final docRow = documents[i];
         onProgress?.call(
-          0.20 + (0.50 * ((i + 1) / (entries.isEmpty ? 1 : entries.length))),
-          'Extracting files (${i + 1}/${entries.length})...',
+          0.20 +
+              (0.50 *
+                  ((i + 1) / (documents.isEmpty ? 1 : documents.length))),
+          'Extracting files (${i + 1}/${documents.length})...',
         );
-        final segments = _validatedSegments(entry.key);
-        final content = base64Url.decode(entry.value as String);
-        final expectedHash = fileHashes[p.posix.joinAll(segments)] as String?;
+        final rawRel = docRow['relativePath'] as String;
+        final origSegments = _validatedSegments(rawRel);
+        final origPosix = p.posix.joinAll(origSegments);
+        final encoded = files[origPosix] as String? ?? files[rawRel] as String?;
+        if (encoded == null) {
+          throw const FormatException(
+            'Backup is missing a referenced document file',
+          );
+        }
+        final content = base64Url.decode(encoded);
+        final expectedHash = fileHashes[origPosix] as String?;
         if (expectedHash != null) {
           final actualDigest = await Sha256().hash(content);
           if (base64Url.encode(actualDigest.bytes) != expectedHash) {
@@ -436,84 +455,91 @@ class BackupService {
             );
           }
         }
-        final destination = File(p.joinAll([stagingRoot.path, ...segments]));
-        await destination.parent.create(recursive: true);
-        await destination.writeAsBytes(content, flush: true);
-      }
-      for (final document in documents) {
-        final segments = _validatedSegments(
-          document['relativePath'] as String,
-        );
-        final stagedFile = File(p.joinAll([stagingRoot.path, ...segments]));
-        if (!await stagedFile.exists()) {
-          throw const FormatException(
-            'Backup is missing a referenced document file',
-          );
+        final category = (docRow['category'] as String?) ?? 'Other';
+        final fileName = origSegments.last;
+        final catDir = Directory(p.join(stagedUserVault.path, category));
+        await catDir.create(recursive: true);
+        var candidate = fileName;
+        var suffix = 1;
+        while (await File(p.join(catDir.path, candidate)).exists()) {
+          candidate =
+              '${p.basenameWithoutExtension(fileName)}_$suffix${p.extension(fileName)}';
+          suffix++;
         }
+        final destination = File(p.join(catDir.path, candidate));
+        await destination.writeAsBytes(content, flush: true);
+        remappedRelPaths[i] = p.posix.join(
+          'vault_files',
+          scope,
+          category,
+          candidate,
+        );
       }
+
       if (restoredMasterKey != null) {
         await security.restoreMasterKey(restoredMasterKey);
         keyChanged = true;
       }
-      if (await currentVault.exists()) {
-        await currentVault.rename(oldVault.path);
+      await currentUserVault.parent.create(recursive: true);
+      if (await currentUserVault.exists()) {
+        await currentUserVault.rename(oldUserVault.path);
         oldMoved = true;
       }
-      await stagedVault.rename(currentVault.path);
+      await stagedUserVault.rename(currentUserVault.path);
       stagedMoved = true;
 
       onProgress?.call(0.85, 'Restoring database records...');
+      await db.deleteAllForRestore();
       await db.transaction(() async {
-        await db.customStatement('DELETE FROM recent_files');
-        await db.customStatement('DELETE FROM document_tags');
-        await db.customStatement('DELETE FROM documents');
-        await db.customStatement('DELETE FROM password_entries');
-        await db.customStatement('DELETE FROM folders');
-        await db.customStatement('DELETE FROM categories');
-        await db.customStatement('DELETE FROM app_settings');
+        final uid = db.activeUserId;
+        final folderIdMap = <int, int>{};
 
-        for (final row in folders.where((row) => row['parentId'] == null)) {
-          await db.customStatement(
-            'INSERT INTO folders(id, name, parent_id, is_favourite, created_at) VALUES (?, ?, NULL, ?, ?)',
-            [
-              row['id'],
-              row['name'],
-              row['isFavourite'] == true ? 1 : 0,
-              row['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
+        for (final row in folders) {
+          final oldId = row['id'] as int?;
+          final newId = await db.customInsert(
+            'INSERT INTO folders(user_id, name, parent_id, is_favourite, created_at) VALUES (?, ?, NULL, ?, ?)',
+            variables: [
+              Variable.withInt(uid),
+              Variable.withString((row['name'] as String?) ?? 'Folder'),
+              Variable.withInt(row['isFavourite'] == true ? 1 : 0),
+              Variable.withInt(
+                (row['createdAt'] as int?) ??
+                    DateTime.now().millisecondsSinceEpoch,
+              ),
             ],
           );
+          if (oldId != null) {
+            folderIdMap[oldId] = newId;
+          }
         }
         for (final row in folders.where((row) => row['parentId'] != null)) {
-          await db.customStatement(
-            'INSERT INTO folders(id, name, parent_id, is_favourite, created_at) VALUES (?, ?, NULL, ?, ?)',
-            [
-              row['id'],
-              row['name'],
-              row['isFavourite'] == true ? 1 : 0,
-              row['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
-            ],
-          );
+          final oldId = row['id'] as int?;
+          final oldParent = row['parentId'] as int?;
+          final newId = oldId == null ? null : folderIdMap[oldId];
+          final newParent = oldParent == null ? null : folderIdMap[oldParent];
+          if (newId != null && newParent != null) {
+            await db.customStatement(
+              'UPDATE folders SET parent_id = ? WHERE id = ? AND user_id = ?',
+              [newParent, newId, uid],
+            );
+          }
         }
-        for (final row in folders.where((row) => row['parentId'] != null)) {
+        for (var i = 0; i < documents.length; i++) {
+          final row = documents[i];
+          final oldFolderId = row['folderId'] as int?;
+          final mappedFolderId =
+              oldFolderId == null ? null : folderIdMap[oldFolderId];
+          final normalizedRel = remappedRelPaths[i]!;
           await db.customStatement(
-            'UPDATE folders SET parent_id = ? WHERE id = ?',
-            [row['parentId'], row['id']],
-          );
-        }
-        for (final row in documents) {
-          final normalizedRel = p.posix.joinAll(
-            _validatedSegments(row['relativePath'] as String),
-          );
-          await db.customStatement(
-            'INSERT INTO documents(id, name, original_name, relative_path, mime_type, size_bytes, folder_id, is_favourite, is_scanned, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO documents(user_id, name, original_name, relative_path, mime_type, size_bytes, folder_id, is_favourite, is_scanned, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
-              row['id'],
+              uid,
               row['name'],
               row['originalName'] ?? row['name'],
               normalizedRel,
               row['mimeType'],
               row['sizeBytes'],
-              row['folderId'],
+              mappedFolderId,
               row['isFavourite'] == true ? 1 : 0,
               row['isScanned'] == true ? 1 : 0,
               row['category'] ?? 'Other',
@@ -524,41 +550,36 @@ class BackupService {
         }
         for (final row in passwords) {
           await db.customStatement(
-            'INSERT INTO password_entries(id, title, username, email, encrypted_password, url, category, encrypted_notes, is_favourite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO password_entries(user_id, title, username, email, encrypted_password, url, category, encrypted_notes, is_favourite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
-              row['id'],
+              uid,
               row['title'],
-              row['username'],
-              row['email'],
+              row['username'] ?? '',
+              row['email'] ?? '',
               row['encryptedPassword'],
-              row['url'],
-              row['category'],
-              row['encryptedNotes'],
+              row['url'] ?? '',
+              row['category'] ?? 'General',
+              row['encryptedNotes'] ?? '',
               row['isFavourite'] == true ? 1 : 0,
               row['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
               row['updatedAt'] ?? DateTime.now().millisecondsSinceEpoch,
             ],
           );
         }
-        for (final row in (data['settings'] as List? ?? const [])) {
-          await db.customStatement(
-            'INSERT OR REPLACE INTO app_settings(key, value) VALUES (?, ?)',
-            [row['key'], row['value']],
-          );
-        }
         for (final row in (data['categories'] as List? ?? const [])) {
           await db.customStatement(
-            'INSERT INTO categories(name, type) VALUES (?, ?)',
-            [row['name'], row['type']],
-          );
-        }
-        for (final row in (data['tags'] as List? ?? const [])) {
-          await db.customStatement(
-            'INSERT INTO document_tags(id, document_id, tag) VALUES (?, ?, ?)',
-            [row['id'], row['documentId'], row['tag']],
+            'INSERT INTO categories(user_id, name, type) VALUES (?, ?, ?)',
+            [uid, row['name'], row['type']],
           );
         }
       });
+      for (final row in (data['settings'] as List? ?? const [])) {
+        final k = row['key'] as String?;
+        final v = row['value'] as String?;
+        if (k != null && v != null) {
+          await db.saveAppSetting(k, v);
+        }
+      }
       db.notifyTablesUpdated(const [
         'recent_files',
         'document_tags',
@@ -569,7 +590,9 @@ class BackupService {
         'app_settings',
       ]);
       databaseCommitted = true;
-      if (await oldVault.exists()) await oldVault.delete(recursive: true);
+      if (await oldUserVault.exists()) {
+        await oldUserVault.delete(recursive: true);
+      }
       onProgress?.call(1.0, 'Restore complete');
       return BackupRestoreSummary(
         restoredFiles: documents.length,
@@ -582,11 +605,11 @@ class BackupService {
         if (keyChanged) {
           await security.restoreMasterKey(previousMasterKey);
         }
-        if (stagedMoved && await currentVault.exists()) {
-          await currentVault.delete(recursive: true);
+        if (stagedMoved && await currentUserVault.exists()) {
+          await currentUserVault.delete(recursive: true);
         }
-        if (oldMoved && await oldVault.exists()) {
-          await oldVault.rename(currentVault.path);
+        if (oldMoved && await oldUserVault.exists()) {
+          await oldUserVault.rename(currentUserVault.path);
         }
       }
       rethrow;
@@ -670,7 +693,10 @@ class BackupService {
       }
 
       final category = (row['category'] as String?) ?? 'Other';
-      final categoryDir = Directory(p.join(dirs.path, 'vault_files', category));
+      final scope = db.userStorageScope;
+      final categoryDir = Directory(
+        p.join(dirs.path, 'vault_files', scope, category),
+      );
       await categoryDir.create(recursive: true);
 
       final desiredFileName = segments.last;
@@ -696,7 +722,12 @@ class BackupService {
       await db.importDocument(
         name: restoredDisplayName,
         originalName: originalName,
-        relativePath: p.posix.join('vault_files', category, candidateFileName),
+        relativePath: p.posix.join(
+          'vault_files',
+          scope,
+          category,
+          candidateFileName,
+        ),
         mimeType:
             (row['mimeType'] as String?) ?? 'application/octet-stream',
         sizeBytes: content.length,

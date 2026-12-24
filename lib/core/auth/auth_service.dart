@@ -70,8 +70,23 @@ class AuthService {
     return null;
   }
 
+  static String normalizeUsername(String? value) {
+    return (value ?? '')
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
+        .trim()
+        .replaceFirst(RegExp(r'^@+'), '')
+        .trim();
+  }
+
+  static String normalizeEmail(String? value) {
+    return (value ?? '')
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
+        .trim()
+        .toLowerCase();
+  }
+
   static String? validateUsername(String? value) {
-    final trimmed = value?.trim() ?? '';
+    final trimmed = normalizeUsername(value);
     if (trimmed.isEmpty) return 'Username is required';
     if (trimmed.length < 3) return 'Username must be at least 3 characters';
     if (trimmed.length > 32) return 'Username must be under 32 characters';
@@ -82,7 +97,7 @@ class AuthService {
   }
 
   static String? validateEmail(String? value) {
-    final trimmed = value?.trim() ?? '';
+    final trimmed = normalizeEmail(value);
     if (trimmed.isEmpty) return 'Email address is required';
     final emailRegex = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$');
     if (!emailRegex.hasMatch(trimmed)) {
@@ -92,7 +107,7 @@ class AuthService {
   }
 
   static String? validatePassword(String? value) {
-    final raw = value ?? '';
+    final raw = (value ?? '').trim();
     if (raw.isEmpty) return 'Password is required';
     if (raw.length < 6) return 'Password must be at least 6 characters';
     if (!RegExp(r'[A-Za-z]').hasMatch(raw) || !RegExp(r'[0-9]').hasMatch(raw)) {
@@ -110,29 +125,35 @@ class AuthService {
     bool rememberSession = true,
   }) async {
     await db.initialize();
-    final nameErr = validateFullName(fullName);
+    final cleanFullName = fullName.trim();
+    final cleanUsername = normalizeUsername(username);
+    final cleanEmail = normalizeEmail(email);
+    final cleanPassword = password.trim();
+    final cleanConfirm = confirmPassword.trim();
+
+    final nameErr = validateFullName(cleanFullName);
     if (nameErr != null) throw AuthValidationException(nameErr);
-    final userErr = validateUsername(username);
+    final userErr = validateUsername(cleanUsername);
     if (userErr != null) throw AuthValidationException(userErr);
-    final emailErr = validateEmail(email);
+    final emailErr = validateEmail(cleanEmail);
     if (emailErr != null) throw AuthValidationException(emailErr);
-    final passErr = validatePassword(password);
+    final passErr = validatePassword(cleanPassword);
     if (passErr != null) throw AuthValidationException(passErr);
-    if (password != confirmPassword) {
+    if (cleanPassword != cleanConfirm) {
       throw const AuthValidationException('Passwords do not match');
     }
 
-    if (await db.isUsernameTaken(username)) {
+    if (await db.isUsernameTaken(cleanUsername)) {
       throw const AuthValidationException('That username is already taken');
     }
-    if (await db.isEmailTaken(email)) {
+    if (await db.isEmailTaken(cleanEmail)) {
       throw const AuthValidationException(
         'An account with this email already exists',
       );
     }
 
     final saltBytes = List<int>.generate(32, (_) => _random.nextInt(256));
-    final hashBytes = await _derivePasswordHash(password, saltBytes);
+    final hashBytes = await _derivePasswordHash(cleanPassword, saltBytes);
     const palette = [
       0xFF315C9F,
       0xFF2E7D6B,
@@ -141,9 +162,9 @@ class AuthService {
       0xFF1E6F8E,
     ];
     final user = await db.createUser(
-      fullName: fullName,
-      username: username,
-      email: email,
+      fullName: cleanFullName,
+      username: cleanUsername,
+      email: cleanEmail,
       passwordHash: base64Url.encode(hashBytes),
       passwordSalt: base64Url.encode(saltBytes),
       avatarColor: palette[_random.nextInt(palette.length)],
@@ -163,7 +184,9 @@ class AuthService {
     bool rememberSession = true,
   }) async {
     await db.initialize();
-    final identifier = usernameOrEmail.trim();
+    final identifier = usernameOrEmail
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
+        .trim();
     if (identifier.isEmpty) {
       throw const AuthValidationException('Enter your username or email');
     }
@@ -171,24 +194,47 @@ class AuthService {
       throw const AuthValidationException('Enter your password');
     }
 
-    final user = await db.findUserByUsernameOrEmail(identifier);
-    if (user == null) {
-      throw const AuthValidationException('Invalid username/email or password');
+    final candidates = await db.findUsersForLogin(identifier);
+    if (candidates.isEmpty) {
+      throw AuthValidationException(
+        'No account found for "$identifier". Check your email/username or tap Sign Up.',
+      );
     }
 
-    final salt = base64Url.decode(user.passwordSalt);
-    final expected = base64Url.decode(user.passwordHash);
-    final actual = await _derivePasswordHash(password, salt);
-    if (!_constantTimeEquals(actual, expected)) {
-      throw const AuthValidationException('Invalid username/email or password');
+    final trimmedPassword = password.trim();
+    UserRow? authenticatedUser;
+    for (final candidate in candidates) {
+      final salt = base64Url.decode(base64Url.normalize(candidate.passwordSalt));
+      final expected = base64Url.decode(
+        base64Url.normalize(candidate.passwordHash),
+      );
+      final actualExact = await _derivePasswordHash(password, salt);
+      if (_constantTimeEquals(actualExact, expected)) {
+        authenticatedUser = candidate;
+        break;
+      }
+      if (trimmedPassword != password && trimmedPassword.isNotEmpty) {
+        final actualTrimmed = await _derivePasswordHash(trimmedPassword, salt);
+        if (_constantTimeEquals(actualTrimmed, expected)) {
+          authenticatedUser = candidate;
+          break;
+        }
+      }
+    }
+
+    if (authenticatedUser == null) {
+      final primary = candidates.first;
+      throw AuthValidationException(
+        'Incorrect password for @${primary.username} (${primary.email}). Tap the eye icon to check capital letters.',
+      );
     }
 
     if (rememberSession) {
-      await _persistSession(user);
+      await _persistSession(authenticatedUser);
     } else {
       await clearPersistedSession();
     }
-    return user;
+    return authenticatedUser;
   }
 
   Future<UserRow?> restoreRememberedSession() async {

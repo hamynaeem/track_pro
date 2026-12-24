@@ -155,14 +155,15 @@ class MainActivity : FlutterFragmentActivity() {
                 return@setMethodCallHandler
             }
             pendingImportResult = result
-            val allowMultiple = call.argument<Boolean>("allowMultiple") ?: true
-            val mode = call.argument<String>("mode")
-            pendingImportMode = mode
+                val allowMultiple = call.argument<Boolean>("allowMultiple") ?: true
+                val mode = call.argument<String>("mode")
+                val userScope = sanitizeScope(call.argument<String>("userScope"))
+                pendingImportMode = if (mode == null) "doc|$userScope" else "$mode|$userScope"
             val pickerIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
-                if (mode != "backup") {
+                if (mode != "backup" && mode != "csv") {
                     putExtra(Intent.EXTRA_MIME_TYPES, supportedMimeTypes)
                 }
             }
@@ -213,9 +214,10 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 "scanDeviceDocuments" -> {
+                    val userScope = sanitizeScope(call.argument<String>("userScope"))
                     backgroundExecutor.execute {
                         try {
-                            val discovered = scanDeviceStorageForDocuments()
+                            val discovered = scanDeviceStorageForDocuments(userScope)
                             runOnUiThread { result.success(discovered) }
                         } catch (error: Exception) {
                             runOnUiThread {
@@ -938,16 +940,154 @@ class MainActivity : FlutterFragmentActivity() {
         )
     }
 
-    private fun scanDeviceStorageForDocuments(): List<Map<String, Any>> {
+    private fun sanitizeScope(raw: String?): String {
+        val cleaned = raw?.replace(Regex("[^a-zA-Z0-9_-]"), "")?.trim().orEmpty()
+        return cleaned.ifBlank { "u_0" }
+    }
+
+    private fun resolvePhoneFolderName(
+        relativePath: String?,
+        bucketName: String?,
+        displayName: String,
+        ext: String,
+    ): String {
+        val rel = (relativePath ?: "").replace('\\', '/').lowercase(Locale.ROOT)
+        val bucketRaw = (bucketName ?: "").trim()
+        val bucketLower = bucketRaw.lowercase(Locale.ROOT)
+        val nameLower = displayName.lowercase(Locale.ROOT)
+        val isImg = categoryFor(ext) == "Images"
+
+        // 1. Screenshots & Screen Recordings
+        if (rel.contains("screenshot") ||
+            bucketLower.contains("screenshot") ||
+            nameLower.startsWith("screenshot_") ||
+            nameLower.startsWith("screenshot-") ||
+            nameLower.contains("screen_shot")
+        ) {
+            return "Screenshots"
+        }
+
+        // 2. WhatsApp Images & WhatsApp Documents
+        if (rel.contains("whatsapp") ||
+            bucketLower.contains("whatsapp") ||
+            Regex("^(img|doc|vid|aud|ptt|stk)-\\d{8}-wa.*", RegexOption.IGNORE_CASE).matches(displayName)
+        ) {
+            return "WhatsApp"
+        }
+
+        // 3. Camera Photos (DCIM/Camera, 100ANDRO, 100MEDIA, etc.)
+        if (bucketLower == "camera" ||
+            bucketLower == "100andro" ||
+            bucketLower == "100media" ||
+            bucketLower == "cameraroll" ||
+            rel.contains("dcim/camera") ||
+            (bucketLower == "dcim" && isImg)
+        ) {
+            return "Camera Photos"
+        }
+
+        // 4. Downloads
+        if (bucketLower == "download" ||
+            bucketLower == "downloads" ||
+            rel.startsWith("download/") ||
+            rel.startsWith("downloads/") ||
+            rel.contains("/download/") ||
+            rel.contains("/downloads/")
+        ) {
+            return "Downloads"
+        }
+
+        // 5. Common social & scanner folders
+        if (rel.contains("telegram") || bucketLower.contains("telegram")) return "Telegram"
+        if (rel.contains("instagram") || bucketLower.contains("instagram")) return "Instagram"
+        if (rel.contains("snapchat") || bucketLower.contains("snapchat")) return "Snapchat"
+        if (rel.contains("facebook") || bucketLower.contains("facebook") || nameLower.startsWith("fb_img")) {
+            return "Facebook"
+        }
+        if (rel.contains("canva") || bucketLower.contains("canva")) return "Canva"
+        if (rel.contains("camscanner") || bucketLower.contains("camscanner")) return "CamScanner"
+
+        // 6. Preserve any real phone album / folder name from BUCKET_DISPLAY_NAME or parent folder
+        val genericRoots = setOf(
+            "", "0", "emulated", "sdcard", "storage", "external_primary",
+            "primary", "files", "media", "trackpro",
+        )
+        if (bucketLower !in genericRoots) {
+            if (bucketLower == "documents" && ext == "pdf") {
+                return "PDFs"
+            }
+            return bucketRaw
+        }
+
+        // 7. Extract last directory segment from relativePath if available
+        val segments = (relativePath ?: "")
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.lowercase(Locale.ROOT) !in genericRoots }
+        val parentSeg = segments.lastOrNull()
+        if (!parentSeg.isNullOrBlank()) {
+            if (parentSeg.equals("Documents", ignoreCase = true) && ext == "pdf") return "PDFs"
+            if (parentSeg.equals("Download", ignoreCase = true)) return "Downloads"
+            if (parentSeg.equals("Camera", ignoreCase = true)) return "Camera Photos"
+            return parentSeg
+        }
+
+        // 8. Clean fallback by file type
+        return when {
+            ext == "pdf" -> "PDFs"
+            isImg -> "Camera Photos"
+            else -> "Documents"
+        }
+    }
+
+    private fun querySourceFolderForUri(uri: Uri, displayName: String, ext: String): String {
+        var bucket: String? = null
+        var relPath: String? = null
+        runCatching {
+            val cols = mutableListOf(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cols += MediaStore.MediaColumns.RELATIVE_PATH
+            }
+            contentResolver.query(uri, cols.toTypedArray(), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val bIdx = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                    if (bIdx >= 0) bucket = c.getString(bIdx)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val rIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                        if (rIdx >= 0) relPath = c.getString(rIdx)
+                    }
+                }
+            }
+        }
+        if (relPath.isNullOrBlank()) {
+            val decoded = runCatching { Uri.decode(uri.toString()) }.getOrDefault(uri.toString())
+            val afterColon = decoded.substringAfterLast(':', "")
+            if (afterColon.contains('/')) {
+                relPath = afterColon.substringBeforeLast('/')
+                if (bucket.isNullOrBlank()) {
+                    bucket = relPath?.substringAfterLast('/')
+                }
+            }
+        }
+        return resolvePhoneFolderName(
+            relativePath = relPath,
+            bucketName = bucket,
+            displayName = displayName,
+            ext = ext,
+        )
+    }
+
+    private fun scanDeviceStorageForDocuments(userScope: String): List<Map<String, Any>> {
         val appFlutterDir = applicationContext.getDir("flutter", MODE_PRIVATE)
-        val indexFile = File(appFlutterDir, "vault_files/.autoscan_index.json")
+        val indexFile = File(appFlutterDir, "vault_files/$userScope/.autoscan_index.json")
         val seenIndex = runCatching {
             if (indexFile.exists()) JSONObject(indexFile.readText()) else JSONObject()
         }.getOrDefault(JSONObject())
 
         val results = mutableListOf<Map<String, Any>>()
         val maxAutoScanFileBytes = 40L * 1024L * 1024L
-        val maxPerScanBatch = 120
+        val maxPerScanBatch = 300
 
         fun processCandidate(
             sourceId: String,
@@ -955,19 +1095,35 @@ class MainActivity : FlutterFragmentActivity() {
             sizeBytes: Long,
             modifiedMs: Long,
             mimeHint: String?,
+            relativePathHint: String?,
+            bucketNameHint: String?,
             opener: () -> InputStream?,
         ) {
             if (results.size >= maxPerScanBatch) return
             if (sizeBytes <= 0L || sizeBytes > maxAutoScanFileBytes) return
+            // Skip PrivateVault's own exported Downloads/TrackPro folder
+            val normRel = (relativePathHint ?: "").replace('\\', '/').lowercase(Locale.ROOT)
+            if (normRel.contains("download/trackpro") || normRel.contains("downloads/trackpro")) {
+                return
+            }
+
             val sanitized = sanitizeName(displayName)
             val ext = sanitized.substringAfterLast('.', "").lowercase(Locale.ROOT)
                 .ifBlank { extensionForMime(mimeHint) }
             if (ext !in autoScanExtensions) return
 
+            val sourceFolder = resolvePhoneFolderName(
+                relativePath = relativePathHint,
+                bucketName = bucketNameHint,
+                displayName = sanitized,
+                ext = ext,
+            )
+
             val fingerprint = "$sizeBytes:$modifiedMs"
             if (seenIndex.optString(sourceId) == fingerprint) {
                 val existingRel = seenIndex.optString("$sourceId#rel")
                 if (existingRel.isNotBlank() && File(appFlutterDir, existingRel).exists()) {
+                    seenIndex.put("$sourceId#folder", sourceFolder)
                     results += mapOf(
                         "sourceUri" to sourceId,
                         "originalName" to sanitized,
@@ -976,6 +1132,7 @@ class MainActivity : FlutterFragmentActivity() {
                         "mimeType" to mimeFor(ext),
                         "sizeBytes" to sizeBytes,
                         "category" to categoryFor(ext),
+                        "sourceFolder" to sourceFolder,
                         "modifiedMs" to modifiedMs,
                     )
                     return
@@ -983,7 +1140,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
 
             val category = categoryFor(ext)
-            val targetDir = File(appFlutterDir, "vault_files/$category")
+            val targetDir = File(appFlutterDir, "vault_files/$userScope/$category")
             if (!targetDir.exists() && !targetDir.mkdirs()) return
             val safeName = if (sanitized.contains('.')) sanitized else "$sanitized.$ext"
             val storedName = uniqueName(targetDir, safeName)
@@ -1011,9 +1168,10 @@ class MainActivity : FlutterFragmentActivity() {
                 return
             }
 
-            val relPath = "vault_files/$category/$storedName"
+            val relPath = "vault_files/$userScope/$category/$storedName"
             seenIndex.put(sourceId, fingerprint)
             seenIndex.put("$sourceId#rel", relPath)
+            seenIndex.put("$sourceId#folder", sourceFolder)
             results += mapOf(
                 "sourceUri" to sourceId,
                 "originalName" to safeName,
@@ -1022,6 +1180,7 @@ class MainActivity : FlutterFragmentActivity() {
                 "mimeType" to mimeFor(ext),
                 "sizeBytes" to copied,
                 "category" to category,
+                "sourceFolder" to sourceFolder,
                 "modifiedMs" to if (modifiedMs > 0L) modifiedMs else System.currentTimeMillis(),
             )
         }
@@ -1034,13 +1193,22 @@ class MainActivity : FlutterFragmentActivity() {
             collections.add(0, MediaStore.Downloads.EXTERNAL_CONTENT_URI)
         }
 
-        val projection = arrayOf(
+        val projectionList = mutableListOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            projectionList += MediaStore.MediaColumns.RELATIVE_PATH
+        } else {
+            @Suppress("DEPRECATION")
+            projectionList += MediaStore.MediaColumns.DATA
+        }
+        val projection = projectionList.toTypedArray()
+
         for (collection in collections) {
             if (results.size >= maxPerScanBatch) break
             runCatching {
@@ -1056,12 +1224,26 @@ class MainActivity : FlutterFragmentActivity() {
                     val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
                     val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
                     val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                    val bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                    val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    }
                     while (cursor.moveToNext() && results.size < maxPerScanBatch) {
                         val id = cursor.getLong(idCol)
                         val name = cursor.getString(nameCol) ?: continue
                         val size = cursor.getLong(sizeCol)
                         val modSec = cursor.getLong(modCol)
                         val mime = cursor.getString(mimeCol)
+                        val bucket = if (bucketCol >= 0) cursor.getString(bucketCol) else null
+                        val rawRel = if (relCol >= 0) cursor.getString(relCol) else null
+                        val relHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            rawRel
+                        } else {
+                            rawRel?.let { File(it).parentFile?.absolutePath }
+                        }
                         val itemUri = ContentUris.withAppendedId(collection, id)
                         processCandidate(
                             sourceId = itemUri.toString(),
@@ -1069,6 +1251,8 @@ class MainActivity : FlutterFragmentActivity() {
                             sizeBytes = size,
                             modifiedMs = if (modSec > 0) modSec * 1000L else System.currentTimeMillis(),
                             mimeHint = mime,
+                            relativePathHint = relHint,
+                            bucketNameHint = bucket ?: relHint?.let { File(it).name },
                             opener = { runCatching { openSourceStream(itemUri) }.getOrNull() },
                         )
                     }
@@ -1076,22 +1260,38 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
+        val extRoot = Environment.getExternalStorageDirectory()
         val publicDirs = listOfNotNull(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            extRoot?.let { File(it, "Android/media/com.whatsapp/WhatsApp/Media") },
+            extRoot?.let { File(it, "WhatsApp/Media") },
         )
         for (pubDir in publicDirs) {
             if (results.size >= maxPerScanBatch) break
             runCatching {
                 if (pubDir.exists() && pubDir.canRead()) {
-                    pubDir.walkTopDown().maxDepth(3).forEach { file ->
-                        if (file.isFile && file.canRead() && results.size < maxPerScanBatch) {
+                    pubDir.walkTopDown().maxDepth(4).forEach { file ->
+                        if (file.isFile &&
+                            !file.name.startsWith(".") &&
+                            file.canRead() &&
+                            results.size < maxPerScanBatch
+                        ) {
+                            val relFromRoot = extRoot?.let { root ->
+                                file.parentFile?.absolutePath
+                                    ?.removePrefix(root.absolutePath)
+                                    ?.trimStart('/', '\\')
+                            } ?: file.parentFile?.name
                             processCandidate(
                                 sourceId = "file://${file.absolutePath}",
                                 displayName = file.name,
                                 sizeBytes = file.length(),
                                 modifiedMs = file.lastModified(),
                                 mimeHint = null,
+                                relativePathHint = relFromRoot,
+                                bucketNameHint = file.parentFile?.name,
                                 opener = { runCatching { file.inputStream() }.getOrNull() },
                             )
                         }
@@ -1338,7 +1538,10 @@ class MainActivity : FlutterFragmentActivity() {
         return mapOf("cancelled" to false, "files" to files, "errors" to errors)
     }
 
-    private fun copyUriToPrivateStorage(uri: Uri, mode: String?): Map<String, Any> {
+    private fun copyUriToPrivateStorage(uri: Uri, modeAndScope: String?): Map<String, Any> {
+        val parts = (modeAndScope ?: "doc|u_0").split("|")
+        val mode = parts.firstOrNull()?.takeIf { it != "doc" }
+        val userScope = sanitizeScope(parts.getOrNull(1))
         val originalName = queryDisplayName(uri) ?: "import_${System.currentTimeMillis()}"
         val sourceMime = contentResolver.getType(uri)
         val sanitizedName = sanitizeName(originalName)
@@ -1360,9 +1563,17 @@ class MainActivity : FlutterFragmentActivity() {
         if (mode == "backup" && extension != "pvault") {
             throw IllegalArgumentException("Only .pvault backup files can be restored")
         }
+        if (mode == "csv" && extension != "csv") {
+            throw IllegalArgumentException("Please select a .csv Google Passwords file")
+        }
         val category = if (mode == "backup") "Backup" else categoryFor(extension)
         val appFlutterDir = applicationContext.getDir("flutter", MODE_PRIVATE)
-        val directory = File(appFlutterDir, "vault_files/$category")
+        val relativeDir = if (mode == "backup") {
+            "vault_files/Backup"
+        } else {
+            "vault_files/$userScope/$category"
+        }
+        val directory = File(appFlutterDir, relativeDir)
         if (!directory.exists() && !directory.mkdirs()) {
             throw IllegalStateException("Could not create private storage directory")
         }
@@ -1414,13 +1625,19 @@ class MainActivity : FlutterFragmentActivity() {
         } else {
             sourceMime
         }
+        val detectedFolder = if (mode == "backup") {
+            ""
+        } else {
+            querySourceFolderForUri(uri, safeName, extension)
+        }
         return mapOf(
             "originalName" to originalName,
             "storedName" to storedName,
-            "relativePath" to "vault_files/$category/$storedName",
+            "relativePath" to "$relativeDir/$storedName",
             "mimeType" to mimeType,
             "sizeBytes" to copiedBytes,
             "category" to category,
+            "sourceFolder" to detectedFolder,
         )
     }
 

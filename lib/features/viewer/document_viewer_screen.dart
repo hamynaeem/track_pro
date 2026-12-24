@@ -53,6 +53,7 @@ Future<void> downloadDocumentsToDevice(
         sourcePath: file.path,
         displayName: doc.name,
         mimeType: doc.mimeType,
+        docId: doc.id,
       );
       if (savedLocation != null) {
         if (context.mounted) {
@@ -106,6 +107,7 @@ Future<void> downloadDocumentsToDevice(
         sourcePath: file.path,
         displayName: doc.name,
         mimeType: doc.mimeType,
+        docId: doc.id,
       );
       if (res != null) {
         savedCount++;
